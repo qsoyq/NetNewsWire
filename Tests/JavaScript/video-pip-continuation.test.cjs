@@ -6,7 +6,7 @@ const { execFileSync } = require('node:child_process');
 const { test } = require('node:test');
 
 const source = readFileSync(resolve(__dirname, '../../iOS/Article/VideoPlayerManager.swift'), 'utf8');
-const policy = source.slice(source.indexOf('nonisolated struct VideoPlaybackRecovery'), source.indexOf('// MARK: - AVPlayerViewControllerDelegate'));
+const policy = source.slice(source.indexOf('struct VideoAutoplaySession'), source.indexOf('// MARK: - AVPlayerViewControllerDelegate'));
 const videoPath = resolve(__dirname, '../NetNewsWire-iOSTests/Resources/video-preview.mp4');
 
 function method(signature) {
@@ -26,9 +26,12 @@ const methods = [
     'private func handleAudioInterruption(', 'private func resumePendingVideoEnd(',
     'private func handleExplicitPlaybackResume(',
     'private func cancelRecovery(', 'private func installPlaybackItem(',
-    'private func requestPlayback(', 'private func restorePlaybackPosition(',
+    'private func requestPlayback(', 'private func startPiPReplacementIfReady(', 'private func restorePlaybackPosition(',
     'private func samplePlayback(', 'private func commitPlaybackProgress(',
     'private func suspendRecovery(', 'private func handlePlaybackFailure(',
+    'enum PlaybackFailureAction:', 'enum ExplicitZeroRateAction:', 'enum PiPReplacementStart {',
+    'static func playbackFailureAction(', 'static func explicitZeroRateAction(', 'static func isNotFound(',
+    'private func skipNotFoundVideo(',
     'private func startNextVideo(', 'private func observePlayerItemEnd(',
     'private func removeEndObserver(', 'private func observePlaybackDiagnostics(',
     'private func handleVideoEnded(', 'enum PlaybackEndAction:',
@@ -97,6 +100,7 @@ struct DiagnosticLogger { func info(_ message: String) {} }
     var playbackArticles = [Article("A"), Article("B"), Article("C")]
     var playbackIndex: Int?
     var currentArticleID: String?
+    var autoplaySession = VideoAutoplaySession()
     var pendingPlaybackArticle: Article?
     var playbackURL: URL?
     var playbackSessionID = UUID()
@@ -106,6 +110,8 @@ struct DiagnosticLogger { func info(_ message: String) {} }
     var consecutiveFailures = 0
     var attemptResolved = false
     var playbackRequested = false
+    var pipReplacementStart: PiPReplacementStart?
+    var canStartPiPReplacement: Bool { canContinuePlayback }
     var ignoredPauseRequestID: Int?
     var resumePosition: Double = 0
     var pendingSeekPosition: Double?

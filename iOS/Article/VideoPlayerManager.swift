@@ -63,6 +63,7 @@ final class VideoPlayerManager: NSObject {
 	private var consecutiveFailures = 0
 	private var attemptResolved = false
 	private var playbackRequested = false
+	private var pipReplacementStart: PiPReplacementStart?
 	private var resumePosition: Double = 0
 	private var pendingSeekPosition: Double?
 	private var seekingForRecovery = false
@@ -82,6 +83,7 @@ final class VideoPlayerManager: NSObject {
 					return
 				}
 				self.pendingVideoEnd = false
+				self.pipReplacementStart = nil
 				if self.retryTask != nil { self.suspendRecovery(reason: "setting-disabled") }
 			}
 		}
@@ -239,12 +241,25 @@ final class VideoPlayerManager: NSObject {
 		canContinuePlayback && !audioInterrupted
 	}
 
+	private var canStartPiPReplacement: Bool {
+		canContinuePlayback || (AppDefaults.shared.pipAutoPlayNextVideo && !isRestoringUserInterface
+			&& pictureInPictureState.withLock { $0.restorationRequested }
+			&& playerViewController?.presentingViewController != nil)
+	}
+
 	private func handleAudioInterruption(began: Bool, shouldResume: Bool) {
 		audioInterrupted = began
 		if began {
-			suspendRecovery(reason: "audio-interruption")
+			suspendRecovery(reason: "audio-interruption", preservePiPReplacementStart: true)
 		} else if shouldResume {
+			if pipReplacementStart == .deferred, let item = player?.currentItem {
+				recovery.resume(now: ProcessInfo.processInfo.systemUptime, mediaTime: item.currentTime().seconds)
+				startPiPReplacementIfReady()
+			}
 			resumePendingVideoEnd()
+		} else if pipReplacementStart == .deferred {
+			pipReplacementStart = nil
+			playbackRequested = false
 		}
 	}
 
@@ -261,6 +276,8 @@ final class VideoPlayerManager: NSObject {
 	}
 
 	private func handleExplicitPlaybackResume() {
+		// A Play command has taken over the deferred handoff. Do not replay it at readiness.
+		if pipReplacementStart == .deferred { pipReplacementStart = .explicitPlay }
 		audioInterrupted = false
 		playbackRequested = true
 		if pendingVideoEnd {
@@ -285,6 +302,7 @@ final class VideoPlayerManager: NSObject {
 		retryTask = nil
 		recovery.suspend()
 		playbackRequested = false
+		pipReplacementStart = nil
 		pendingSeekPosition = nil
 		seekingForRecovery = false
 	}
@@ -313,16 +331,29 @@ final class VideoPlayerManager: NSObject {
 		}
 	}
 
-	private func requestPlayback(for item: AVPlayerItem) {
+	private func requestPlayback(for item: AVPlayerItem, waitForPiPReadiness: Bool = false) {
 		guard Self.isCurrentPlaybackItem(item, currentItem: player?.currentItem) else {
 			return
 		}
 		playbackRequested = true
-		if pendingSeekPosition != nil {
+		if waitForPiPReadiness {
+			pipReplacementStart = .deferred
+			startPiPReplacementIfReady()
+		} else if pendingSeekPosition != nil {
 			if item.status == .readyToPlay { restorePlaybackPosition(for: item) }
 		} else {
 			player?.play()
 		}
+	}
+
+	private func startPiPReplacementIfReady() {
+		guard pipReplacementStart == .deferred, playbackRequested, !attemptResolved, !recovery.isSuspended,
+			!audioInterrupted, canStartPiPReplacement, let item = player?.currentItem, item.status == .readyToPlay else {
+			return
+		}
+		pipReplacementStart = nil
+		requestPlayback(for: item)
+		logPlaybackDiagnostics(for: item, event: "play-after-not-found-ready")
 	}
 
 	private func restorePlaybackPosition(for item: AVPlayerItem) {
@@ -366,7 +397,7 @@ final class VideoPlayerManager: NSObject {
 		}
 		let playing = player?.timeControlStatus == .playing && !seekingForRecovery
 		let waiting = player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
-			|| pendingSeekPosition != nil || seekingForRecovery
+			|| pipReplacementStart == .deferred || pendingSeekPosition != nil || seekingForRecovery
 		let sample = recovery.sample(now: ProcessInfo.processInfo.systemUptime, mediaTime: item.currentTime().seconds,
 			playing: playing, waiting: waiting && canRecoverPlayback)
 		switch sample {
@@ -402,9 +433,10 @@ final class VideoPlayerManager: NSObject {
 		ArticleMediaLog.log(.info, operation: "Native video recovery", message: "request=\(playbackRequestID) articleID=\(article.articleID) action=commit-progress")
 	}
 
-	private func suspendRecovery(reason: String) {
+	private func suspendRecovery(reason: String, preservePiPReplacementStart: Bool = false) {
 		retryTask?.cancel()
 		retryTask = nil
+		if !preservePiPReplacementStart { pipReplacementStart = nil }
 		recovery.suspend()
 		ArticleMediaLog.log(.info, operation: "Native video recovery", message: "request=\(playbackRequestID) action=suspend reason=\(reason)")
 	}
@@ -428,6 +460,7 @@ final class VideoPlayerManager: NSObject {
 			break
 		}
 		attemptResolved = true
+		pipReplacementStart = nil
 		if player?.rate != 0 { ignoredPauseRequestID = playbackRequestID }
 		player?.pause()
 		guard NetworkMonitor.shared.isConnected else {
@@ -472,6 +505,8 @@ final class VideoPlayerManager: NSObject {
 
 	enum PlaybackFailureAction: Equatable { case ignore, skipNotFound, recover }
 
+	enum PiPReplacementStart { case deferred, explicitPlay }
+
 	enum ExplicitZeroRateAction: Equatable {
 		case ignore
 		case failPlayback
@@ -487,7 +522,8 @@ final class VideoPlayerManager: NSObject {
 		retryPending: Bool,
 		seekingForRecovery: Bool,
 		pendingVideoEnd: Bool,
-		audioInterrupted: Bool
+		audioInterrupted: Bool,
+		pipReplacementStart: PiPReplacementStart? = nil
 	) -> ExplicitZeroRateAction {
 		if ignoredPause {
 			return .ignore
@@ -501,7 +537,12 @@ final class VideoPlayerManager: NSObject {
 		if retryPending || seekingForRecovery {
 			return .suspendRecovery
 		}
-		if itemStatus == .readyToPlay || pendingVideoEnd || audioInterrupted {
+		// A deferred replacement has not received Play yet. Once explicitly started,
+		// a Pause applies even if the item is still loading.
+		if pipReplacementStart == .deferred {
+			return .ignore
+		}
+		if pipReplacementStart == .explicitPlay || itemStatus == .readyToPlay || pendingVideoEnd || audioInterrupted {
 			return .pausePlayback
 		}
 		return .ignore
@@ -531,7 +572,7 @@ final class VideoPlayerManager: NSObject {
 	}
 
 	private func skipNotFoundVideo() {
-		guard let coordinator, let index = playbackIndex, playbackArticles.indices.contains(index) else {
+		guard let index = playbackIndex, playbackArticles.indices.contains(index) else {
 			// Without the queue identity it is unsafe to mark the displayed article read.
 			finishPlaybackSession()
 			return
@@ -544,15 +585,20 @@ final class VideoPlayerManager: NSObject {
 		appDelegate.resumeDatabaseProcessingIfNecessary()
 		markArticles(Set([article]), statusKey: .read, flag: true)
 		ArticleMediaLog.log(.info, operation: "Native video recovery", message: "session=\(playbackSessionID) request=\(playbackRequestID) articleID=\(article.articleID) action=skip-not-found")
-		guard let next = nextArticleForPlayback(coordinator),
-			let url = Self.extractFirstVideoURL(from: next.body) else {
-			finishPlaybackSession()
-			return
+		for next in playbackArticles.dropFirst(index + 1) {
+			if let url = Self.extractFirstVideoURL(from: next.body) {
+				// Clear the failed item's rate. A play request during this handoff can be
+				// overwritten by AVKit before the replacement is ready.
+				player?.pause()
+				startNextVideo(next, url: url, waitForReadiness: true)
+				return
+			}
 		}
-		startNextVideo(next, url: url)
+		ArticleMediaLog.log(.info, operation: "Native video recovery", message: "request=\(playbackRequestID) action=finish reason=no-remaining-video")
+		finishPlaybackSession()
 	}
 
-	private func startNextVideo(_ article: Article, url: URL) {
+	private func startNextVideo(_ article: Article, url: URL, waitForReadiness: Bool = false) {
 		guard canContinuePlayback else {
 			return
 		}
@@ -566,7 +612,7 @@ final class VideoPlayerManager: NSObject {
 		coordinator?.retainArticleForVideoPlayback(article)
 		let item = AVPlayerItem(url: url)
 		installPlaybackItem(item)
-		requestPlayback(for: item)
+		requestPlayback(for: item, waitForPiPReadiness: waitForReadiness)
 	}
 
 	// MARK: - Private
@@ -651,7 +697,10 @@ final class VideoPlayerManager: NSObject {
 				}
 				self.logPlaybackDiagnostics(for: item, event: "item-status-\(status)")
 				if item.status == .failed { self.handlePlaybackFailure(item, reason: "item-failed") }
-				if item.status == .readyToPlay { self.restorePlaybackPosition(for: item) }
+				if item.status == .readyToPlay {
+					self.restorePlaybackPosition(for: item)
+					self.startPiPReplacementIfReady()
+				}
 			}
 		}
 		playerTimeControlObservation = player?.observe(\.timeControlStatus, options: [.new]) { [weak self, weak item] _, change in
@@ -697,7 +746,8 @@ final class VideoPlayerManager: NSObject {
 						retryPending: self.retryTask != nil,
 						seekingForRecovery: self.seekingForRecovery,
 						pendingVideoEnd: self.pendingVideoEnd,
-						audioInterrupted: self.audioInterrupted
+						audioInterrupted: self.audioInterrupted,
+						pipReplacementStart: self.pipReplacementStart
 					) {
 					case .ignore:
 						break
@@ -710,6 +760,7 @@ final class VideoPlayerManager: NSObject {
 						self.recovery.pause()
 					case .pausePlayback:
 						self.playbackRequested = false
+						self.pipReplacementStart = nil
 						self.recovery.pause()
 					}
 				} else {
@@ -897,6 +948,7 @@ final class VideoPlayerManager: NSObject {
 		}
 
 		guard let playerViewController, playerViewController.presentingViewController == nil else {
+			startPiPReplacementIfReady()
 			completionHandler(true)
 			return
 		}
@@ -905,7 +957,9 @@ final class VideoPlayerManager: NSObject {
 
 		let finish: (Bool) -> Void = { restored in
 			self.isRestoringUserInterface = false
-			if !restored {
+			if restored {
+				self.startPiPReplacementIfReady()
+			} else {
 				self.pictureInPictureState.withLock { $0.restorationRequested = false }
 				if !self.isPiPActive, playerViewController.presentingViewController == nil {
 					self.finishPlaybackSession()
@@ -1081,9 +1135,11 @@ extension VideoPlayerManager: AVPlayerViewControllerDelegate {
 			}
 			Self.logger.info("PiP stopped")
 			self.pendingVideoEnd = false
-			self.suspendRecovery(reason: "pip-stopped")
-			if !self.pictureInPictureState.withLock({ $0.restorationRequested }),
-				playerViewController.presentingViewController == nil {
+			let restorationRequested = self.pictureInPictureState.withLock { $0.restorationRequested }
+			if !restorationRequested || self.pipReplacementStart != .deferred {
+				self.suspendRecovery(reason: "pip-stopped")
+			}
+			if !restorationRequested, playerViewController.presentingViewController == nil {
 				self.finishPlaybackSession()
 			}
 			appDelegate.suspendApplicationIfNeededAfterPlayback()

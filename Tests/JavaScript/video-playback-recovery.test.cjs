@@ -87,6 +87,7 @@ test('production failure transitions skip once, preserve unread candidates, and 
 import Foundation
 import AVFoundation
 ${policy}
+${method('struct VideoAutoplaySession')}
 final class Article: Hashable {
     let articleID: String
     let accountID = "account"
@@ -129,6 +130,7 @@ enum ArticleMediaLog {
     var playbackArticles = [Article("A"), Article("B"), Article("C"), Article("D")]
     var playbackIndex: Int?
     var currentArticleID: String?
+    var autoplaySession = VideoAutoplaySession()
     var pendingPlaybackArticle: Article?
     var playbackURL: URL?
     var playbackSessionID = UUID()
@@ -137,6 +139,7 @@ enum ArticleMediaLog {
     var consecutiveFailures = 0
     var attemptResolved = false
     var playbackRequested = true
+    var pipReplacementStart: PiPReplacementStart?
     var ignoredPauseRequestID: Int?
     var resumePosition: Double = 0
     var retryTask: Task<Void, Never>?
@@ -151,12 +154,25 @@ enum ArticleMediaLog {
         recovery.startAttempt(now: 0)
         player?.replaceCurrentItem(with: item)
     }
-    func requestPlayback(for item: AVPlayerItem) { playbackRequested = true }
-    func suspendRecovery(reason: String) { retryTask?.cancel(); retryTask = nil; recovery.suspend() }
+    func requestPlayback(for item: AVPlayerItem, waitForPiPReadiness: Bool = false) {
+        playbackRequested = true
+        pipReplacementStart = waitForPiPReadiness ? .deferred : nil
+    }
+    func suspendRecovery(reason: String, preservePiPReplacementStart: Bool = false) {
+        retryTask?.cancel()
+        retryTask = nil
+        if !preservePiPReplacementStart { pipReplacementStart = nil }
+        recovery.suspend()
+    }
     func finishPlaybackSession() { finished = true }
     static func extractFirstVideoURL(from html: String?) -> URL? { URL(string: "http://127.0.0.1:1/test.mp4") }
     ${method('static func isCurrentPlaybackItem(')}
     ${method('private func handlePlaybackFailure(')}
+    ${method('enum PlaybackFailureAction:')}
+    ${method('enum PiPReplacementStart {')}
+    ${method('static func playbackFailureAction(')}
+    ${method('static func isNotFound(')}
+    ${method('private func skipNotFoundVideo(')}
     ${method('private func nextArticleForPlayback(')}
     ${method('private func startNextVideo(')}
     ${method('private func commitPlaybackProgress(')}

@@ -529,14 +529,56 @@ import XCTest
 		XCTAssertNil(root.presentedViewController)
 	}
 
-	func testPiPContinuationSkipsUnavailableVideoAndMarksItReadAfterRateReset() async throws {
+	func testPiPContinuationStartsPlayableReplacementAfterRateReset() async throws {
+		try await checkPiPRecovery(.replaceUnavailable)
+	}
+
+	func testPiPRecoveryContinuesPastConsecutiveUnavailableVideosAndTextArticles() async throws {
+		try await checkPiPRecovery(.interleavedText)
+	}
+
+	func testDisablingPiPContinuationWhileReplacementLoadsDoesNotRestartPlayback() async throws {
+		try await checkPiPRecovery(.disableContinuation)
+	}
+
+	func testExplicitPlayThenPauseWhilePiPReplacementLoadsDoesNotRestartPlayback() async throws {
+		try await checkPiPRecovery(.pauseAfterExplicitPlay)
+	}
+
+	func testPausePreventsTheQueueFromSkippingAnotherUnavailableReplacement() async throws {
+		try await checkPiPRecovery(.pauseBeforeUnavailableReplacement)
+	}
+
+	func testPiPRestorationStartsTheStillLoadingReplacementInFullScreen() async throws {
+		try await checkPiPRecovery(.restorePlayer)
+	}
+
+	func testPiPReplacementWaitsForAudioInterruptionToResume() async throws {
+		try await checkPiPRecovery(.audioInterruption(shouldResume: true))
+	}
+
+	func testPiPReplacementRemainsPausedWhenAudioInterruptionShouldNotResume() async throws {
+		try await checkPiPRecovery(.audioInterruption(shouldResume: false))
+	}
+
+	func testPiPRecoveryFinishesWithNoRemainingVideo() async throws {
+		try await checkPiPRecovery(.noRemainingVideo)
+	}
+
+	private enum PiPRecoveryScenario: Equatable {
+		case replaceUnavailable, interleavedText, disableContinuation, pauseAfterExplicitPlay, noRemainingVideo
+		case pauseBeforeUnavailableReplacement, restorePlayer
+		case audioInterruption(shouldResume: Bool)
+	}
+
+	private func checkPiPRecovery(_ scenario: PiPRecoveryScenario) async throws {
 		let settings: [MediaSetting] = [.autoplayVideo, .pipAutoPlayNextVideo, .useNativeVideoPlayer,
 			.hideArticleBodyMedia, .prefetchNextArticleContent, .loadVideoFirstFramePreview]
 		let originals = settings.map { AppDefaults.shared[keyPath: $0.keyPath] }
 		let manager = VideoPlayerManager.shared
 		let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "video-preview", withExtension: "mp4"))
 		let videoData = try Data(contentsOf: fixture)
-		let server = try EphemeralNotFoundServer(videoData: videoData)
+		let server = try EphemeralNotFoundServer(videoData: videoData, failReplacement: scenario == .pauseBeforeUnavailableReplacement)
 		defer {
 			server.stop()
 			manager.stop()
@@ -566,16 +608,23 @@ import XCTest
 			AccountManager.shared.deleteAccount(account)
 		}
 
-		let urls = [
-			server.playableURL.absoluteString,
-			server.notFoundURL.absoluteString,
-			server.playableURL.absoluteString
-		]
+		let urls: [URL?]
+		switch scenario {
+		case .replaceUnavailable, .disableContinuation, .pauseAfterExplicitPlay, .audioInterruption, .restorePlayer:
+			urls = [server.playableURL, server.notFoundURL, server.playableURL]
+		case .pauseBeforeUnavailableReplacement:
+			urls = [server.playableURL, server.notFoundURL, server.playableURL, server.notFoundURL]
+		case .interleavedText:
+			urls = [server.playableURL, server.notFoundURL, nil, server.notFoundURL, nil, server.playableURL]
+		case .noRemainingVideo:
+			urls = [server.playableURL, server.notFoundURL, nil]
+		}
 		let now = Date()
 		let items = Set(urls.enumerated().map { index, videoURL in
-			ParsedItem(syncServiceID: nil, uniqueID: "\(token)-\(index)", feedURL: feed.url,
+			let body = videoURL.map { "<video src=\"\($0.absoluteString)\" controls preload=\"none\"></video>" } ?? "<p>No video</p>"
+			return ParsedItem(syncServiceID: nil, uniqueID: "\(token)-\(index)", feedURL: feed.url,
 				url: nil, externalURL: nil, title: "Video article \(index)", language: nil,
-				contentHTML: "<video src=\"\(videoURL)\" controls preload=\"none\"></video>",
+				contentHTML: body,
 				contentText: nil, markdown: nil, summary: nil, imageURL: nil, bannerImageURL: nil,
 				datePublished: now.addingTimeInterval(Double(-index)), dateModified: nil, authors: nil, tags: nil, attachments: nil)
 		})
@@ -583,10 +632,9 @@ import XCTest
 		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
 			coordinator.discloseFeed(feed, initialLoad: true, animations: []) { continuation.resume() }
 		}
-		try await waitUntil { coordinator.articles.count == 3 }
+		try await waitUntil { coordinator.articles.count == urls.count }
 		let articles = coordinator.articles
-		XCTAssertFalse(articles[1].status.read)
-		XCTAssertFalse(articles[2].status.read)
+		XCTAssertTrue(articles.dropFirst().allSatisfy { !$0.status.read })
 
 		let presenter = UIViewController()
 		let window = try XCTUnwrap(scene.window)
@@ -605,27 +653,107 @@ import XCTest
 		}
 
 		NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: firstItem)
-		try await waitUntil { player.currentItem !== firstItem && server.hasAcceptedNotFoundRequest }
+		try await waitUntil { player.currentItem !== firstItem && server.notFoundResponse.hasReceivedRequest }
+		let failedItem = try XCTUnwrap(player.currentItem)
 		// Simulate AVKit resetting rate to 0 with SetRateCalled while the unavailable item is still loading (.unknown).
 		player.pause()
-		await Task.yield()
-		try await Task.sleep(for: .milliseconds(25))
-		server.releaseNotFoundResponse()
+		server.notFoundResponse.release()
 
-		try await waitUntil {
-			articles[1].status.read && manager.hasPlayback(in: articles[2])
+		if scenario == .noRemainingVideo {
+			try await waitUntil { player.currentItem == nil && articles[1].status.read }
+			XCTAssertFalse(articles[2].status.read, "Finishing must not mark a text article read")
+			return
 		}
-		XCTAssertTrue(articles[1].status.read, "Unavailable 404 article must be marked read when skipped")
-		XCTAssertFalse(manager.hasPlayback(in: articles[1]), "Skipped 404 article must not remain in playback history")
-		XCTAssertTrue(manager.hasPlayback(in: articles[2]), "PiP continuation must advance to the following video article")
+		try await waitUntil("Did not request the playable replacement after skipping unavailable videos") {
+			server.playableResponse.hasReceivedRequest
+		}
+		let replacement = try XCTUnwrap(player.currentItem)
+		let replacementArticle = articles[scenario == .pauseBeforeUnavailableReplacement ? 2 : articles.count - 1]
+		XCTAssertFalse(replacement === failedItem)
+		XCTAssertTrue(manager.hasPlayback(in: replacementArticle))
+		XCTAssertEqual(replacement.status, .unknown)
+		if scenario == .pauseAfterExplicitPlay || scenario == .pauseBeforeUnavailableReplacement {
+			XCTAssertEqual(player.rate, 0, "No automatic play should be issued before readiness")
+			player.play()
+			try await waitUntil { player.rate > 0 }
+			// Let the rate notification reach the playback manager while the HTTP response is gated.
+			try await Task.sleep(for: .milliseconds(50))
+		}
+		// The observed regression resets the replacement's rate too, before it becomes ready.
+		player.pause()
+		XCTAssertEqual(player.rate, 0)
+		if scenario == .pauseBeforeUnavailableReplacement {
+			// Deliver the Pause while the response is still held. A subsequent error is not permission to advance.
+			try await Task.sleep(for: .milliseconds(50))
+			server.playableResponse.release()
+			try await waitUntil { replacement.status == .failed }
+			try await Task.sleep(for: .milliseconds(600))
+			XCTAssertTrue(player.currentItem === replacement)
+			XCTAssertTrue(articles[1].status.read)
+			XCTAssertFalse(replacementArticle.status.read)
+			XCTAssertFalse(articles[3].status.read)
+			return
+		}
+		if scenario == .disableContinuation {
+			AppDefaults.shared.pipAutoPlayNextVideo = false
+		}
+		if scenario == .restorePlayer {
+			let restored = await withCheckedContinuation { continuation in
+				manager.playerViewController(playerController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { success in
+					continuation.resume(returning: success)
+				})
+				manager.playerViewControllerDidStopPictureInPicture(playerController)
+			}
+			XCTAssertTrue(restored)
+			XCTAssertFalse(manager.isPiPActive)
+			XCTAssertNotNil(playerController.presentingViewController)
+		}
+		var audioInterruptionActive = false
+		defer {
+			if audioInterruptionActive { postAudioInterruption(.ended) }
+		}
+		if case .audioInterruption = scenario {
+			postAudioInterruption(.began)
+			audioInterruptionActive = true
+		}
+		server.playableResponse.release()
+		try await waitUntil("The replacement MP4 did not become ready") { replacement.status == .readyToPlay }
+		if case .audioInterruption(let shouldResume) = scenario {
+			XCTAssertEqual(player.timeControlStatus, .paused)
+			XCTAssertEqual(replacement.currentTime().seconds, 0)
+			postAudioInterruption(.ended, options: shouldResume ? .shouldResume : [])
+			audioInterruptionActive = false
+		}
+		if scenario == .disableContinuation || scenario == .pauseAfterExplicitPlay || scenario == .audioInterruption(shouldResume: false) {
+			try await Task.sleep(for: .milliseconds(500))
+			XCTAssertEqual(player.timeControlStatus, .paused)
+			XCTAssertEqual(replacement.currentTime().seconds, 0)
+		} else {
+			try await waitUntil("The replacement became ready but did not begin playing") {
+				player.currentItem === replacement && replacement.currentTime().seconds > 0
+			}
+		}
+		for (article, url) in zip(articles.dropFirst(), urls.dropFirst()) {
+			if url == server.notFoundURL {
+				XCTAssertTrue(article.status.read, "Unavailable 404 articles must be marked read when skipped")
+				XCTAssertFalse(manager.hasPlayback(in: article), "Skipped videos must not remain in playback history")
+			} else if url == nil {
+				XCTAssertFalse(article.status.read, "Skipping a text article must not mark it read")
+			}
+		}
 	}
 
-	private func waitUntil(_ predicate: () -> Bool) async throws {
+	private func postAudioInterruption(_ type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions = []) {
+		NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(),
+			userInfo: [AVAudioSessionInterruptionTypeKey: type.rawValue, AVAudioSessionInterruptionOptionKey: options.rawValue])
+	}
+
+	private func waitUntil(_ message: String = "Timed out waiting for playback restoration", _ predicate: () -> Bool) async throws {
 		for _ in 0..<400 {
 			if predicate() { return }
 			try await Task.sleep(for: .milliseconds(25))
 		}
-		XCTFail("Timed out waiting for playback restoration")
+		XCTFail(message)
 		throw CocoaError(.coderInvalidValue)
 	}
 }
@@ -640,33 +768,42 @@ private func autoplayArticle(_ id: String, accountID: String = "autoplay-test") 
 private final class EphemeralNotFoundServer: @unchecked Sendable {
 	let notFoundURL: URL
 	let playableURL: URL
+	let notFoundResponse = ResponseGate()
+	let playableResponse = ResponseGate()
 	private let listenSocket: Int32
 	private let acceptQueue = DispatchQueue(label: "EphemeralNotFoundServer")
-	private let gate = DispatchSemaphore(value: 0)
-	private struct State {
-		var acceptedNotFound = false
-		var releasedNotFound = false
-	}
-	private let state = OSAllocatedUnfairLock(initialState: State())
 
-	var hasAcceptedNotFoundRequest: Bool {
-		state.withLock { $0.acceptedNotFound }
-	}
+	final class ResponseGate: @unchecked Sendable {
+		private let semaphore = DispatchSemaphore(value: 0)
+		private let state = OSAllocatedUnfairLock(initialState: (received: false, released: false))
 
-	func releaseNotFoundResponse() {
-		let shouldSignal = state.withLock { state -> Bool in
-			guard !state.releasedNotFound else {
-				return false
+		var hasReceivedRequest: Bool {
+			state.withLock { $0.received }
+		}
+
+		func waitForRelease() {
+			let shouldWait = state.withLock { state in
+				state.received = true
+				return !state.released
 			}
-			state.releasedNotFound = true
-			return true
+			if shouldWait {
+				_ = semaphore.wait(timeout: .now() + 5)
+			}
 		}
-		if shouldSignal {
-			gate.signal()
+
+		func release() {
+			let shouldSignal = state.withLock { state in
+				let shouldSignal = !state.released
+				state.released = true
+				return shouldSignal
+			}
+			if shouldSignal {
+				semaphore.signal()
+			}
 		}
 	}
 
-	init(videoData: Data) throws {
+	init(videoData: Data, failReplacement: Bool) throws {
 		let fd = socket(AF_INET, SOCK_STREAM, 0)
 		guard fd >= 0 else {
 			throw POSIXError(.EIO)
@@ -703,41 +840,58 @@ private final class EphemeralNotFoundServer: @unchecked Sendable {
 		listenSocket = fd
 		notFoundURL = missingURL
 		playableURL = validURL
-		let state = self.state
-		let gate = self.gate
-		acceptQueue.async { [listenSocket] in
-			let notFoundResponse = Array("HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-			let okHeader = Array("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: \(videoData.count)\r\nConnection: close\r\n\r\n".utf8)
+		acceptQueue.async { [listenSocket, notFoundResponse, playableResponse] in
+			let notFoundHeader = Array("HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
 			let okBody = Array(videoData)
 			while true {
 				let client = accept(listenSocket, nil, nil)
 				guard client >= 0 else {
 					break
 				}
+				var noSigPipe: Int32 = 1
+				_ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 				var buffer = [UInt8](repeating: 0, count: 2048)
 				let count = read(client, &buffer, buffer.count)
 				let request = count > 0 ? String(decoding: buffer.prefix(count), as: UTF8.self) : ""
 				if request.contains("/video-preview.mp4") {
-					_ = okHeader.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
-					_ = okBody.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+					playableResponse.waitForRelease()
+					if failReplacement {
+						_ = notFoundHeader.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+					} else {
+						Self.sendVideo(okBody, for: request, to: client)
+					}
 				} else {
-					let waitOnGate = state.withLock { s -> Bool in
-						let first = !s.acceptedNotFound
-						s.acceptedNotFound = true
-						return first && !s.releasedNotFound
-					}
-					if waitOnGate {
-						_ = gate.wait(timeout: .now() + 5)
-					}
-					_ = notFoundResponse.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+					notFoundResponse.waitForRelease()
+					_ = notFoundHeader.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
 				}
 				close(client)
 			}
 		}
 	}
 
+	private static func sendVideo(_ bytes: [UInt8], for request: String, to client: Int32) {
+		var range = 0..<bytes.count
+		var header = "HTTP/1.1 200 OK\r\n"
+		if let rangeHeader = request.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range: bytes=") }) {
+			let bounds = rangeHeader.dropFirst("range: bytes=".count).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+			if bounds.count == 2, let start = Int(bounds[0]), start >= 0, start < bytes.count {
+				let end = min(Int(bounds[1]) ?? bytes.count - 1, bytes.count - 1)
+				if start <= end {
+					range = start..<(end + 1)
+					header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(end)/\(bytes.count)\r\n"
+				}
+			}
+		}
+		header += "Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: \(range.count)\r\nConnection: close\r\n\r\n"
+		_ = Array(header.utf8).withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+		if !request.hasPrefix("HEAD ") {
+			_ = bytes[range].withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+		}
+	}
+
 	func stop() {
-		releaseNotFoundResponse()
+		notFoundResponse.release()
+		playableResponse.release()
 		shutdown(listenSocket, SHUT_RDWR)
 		close(listenSocket)
 	}

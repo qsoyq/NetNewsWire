@@ -48,6 +48,10 @@ final class PlayerController {
         self.completion = completion
     }
 }
+struct AutoplaySession {
+    var finished = false
+    mutating func finish() { finished = true }
+}
 final class Manager {
     var player: Player? = Player()
     var playerViewController: PlayerController? = PlayerController()
@@ -57,6 +61,7 @@ final class Manager {
     var isRestoringUserInterface = false
     var observing = true
     var playbackSessionID = UUID()
+    var autoplaySession = AutoplaySession()
     var pendingPlaybackArticle: String? = "pending"
     var playbackIndex: Int? = 0
     var playbackURL: URL?
@@ -75,6 +80,7 @@ manager.finishPlaybackSession {
     precondition(manager.currentArticleID == nil && manager.playbackArticles.isEmpty)
     precondition(!manager.observing && manager.playerViewController == nil)
     precondition(manager.recoveryCancelled && manager.pendingPlaybackArticle == nil && manager.playbackIndex == nil)
+    precondition(manager.autoplaySession.finished)
     navigations += 1
     // Model the next page immediately starting another session.
     manager.player?.replaceCurrentItem(with: 2)
