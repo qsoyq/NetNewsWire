@@ -186,6 +186,8 @@ final class MainTimelineModernViewController: UIViewController, UndoableCommandR
 	}()
 	private lazy var searchController = UISearchController(searchResultsController: feedSearchResultsController)
 	private var pendingFeedSearchSelection: Feed?
+	private var feedAuthorSearchTask: Task<Void, Never>?
+	private var feedAuthorSearchQuery: String?
 	private let keyboardManager = KeyboardManager(type: .timeline)
 	private static let logger = Logger(subsystem: Logger.nnwSubsystem, category: "MainTimelineModernViewController")
 
@@ -1024,7 +1026,50 @@ extension MainTimelineModernViewController {
 		return article.iconImage()
 	}
 
+	private func cancelFeedAuthorSearch() {
+		feedAuthorSearchTask?.cancel()
+		feedAuthorSearchTask = nil
+		feedAuthorSearchQuery = nil
+	}
+
+	private func searchFeedAuthors(_ searchString: String) {
+		let query = searchString.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard query != feedAuthorSearchQuery else {
+			return
+		}
+		cancelFeedAuthorSearch()
+		feedSearchResultsController.update(feeds: [])
+		guard !query.isEmpty else {
+			return
+		}
+		feedAuthorSearchQuery = query
+		feedAuthorSearchTask = Task { @MainActor [weak self] in
+			do {
+				try await Task.sleep(for: .milliseconds(250))
+				guard let coordinator = self?.coordinator else {
+					return
+				}
+				let feeds = try await coordinator.searchFeeds(byAuthor: query)
+				try Task.checkCancellation()
+				guard let self, self.searchController.isActive,
+					self.searchController.searchBar.selectedScopeButtonIndex == SearchScope.feeds.rawValue,
+					self.feedAuthorSearchQuery == query else {
+					return
+				}
+				self.feedSearchResultsController.update(feeds: feeds)
+				self.feedAuthorSearchTask = nil
+			} catch {
+				guard !Task.isCancelled else {
+					return
+				}
+				self?.cancelFeedAuthorSearch()
+				Self.logger.error("Feed author search failed: \(error.localizedDescription, privacy: .public)")
+			}
+		}
+	}
+
 	private func searchArticles(_ searchString: String, _ searchScope: SearchScope) {
+		cancelFeedAuthorSearch()
 		assert(coordinator != nil)
 		coordinator?.searchArticles(searchString, searchScope)
 	}
@@ -1388,6 +1433,7 @@ extension MainTimelineModernViewController: UISearchControllerDelegate {
 	}
 
 	func willDismissSearchController(_ searchController: UISearchController) {
+		cancelFeedAuthorSearch()
 		searchController.searchBar.showsScopeBar = false
 		// Async to avoid iOS 26 UINavigationBar crashes during the search-bar dismissal
 		// transition — endSearching() mutates the timeline and the navigation stack.
@@ -1410,7 +1456,7 @@ extension MainTimelineModernViewController: UISearchResultsUpdating {
 		let searchScope = SearchScope(rawValue: searchController.searchBar.selectedScopeButtonIndex)!
 		updateSearchScope(searchScope)
 		if searchScope == .feeds {
-			feedSearchResultsController.update(feeds: coordinator?.searchFeeds(byAuthor: searchController.searchBar.text ?? "") ?? [])
+			searchFeedAuthors(searchController.searchBar.text ?? "")
 		} else {
 			searchArticles(searchController.searchBar.text!, searchScope)
 		}
@@ -1423,7 +1469,7 @@ extension MainTimelineModernViewController: UISearchBarDelegate {
 		let searchScope = SearchScope(rawValue: selectedScope)!
 		updateSearchScope(searchScope)
 		if searchScope == .feeds {
-			feedSearchResultsController.update(feeds: coordinator?.searchFeeds(byAuthor: searchBar.text ?? "") ?? [])
+			searchFeedAuthors(searchBar.text ?? "")
 		} else {
 			searchArticles(searchBar.text!, searchScope)
 		}

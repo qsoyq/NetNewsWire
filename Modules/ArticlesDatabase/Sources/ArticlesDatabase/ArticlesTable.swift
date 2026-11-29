@@ -23,6 +23,8 @@ final class ArticlesTable: DatabaseTable, Sendable {
 	private let searchTable: SearchTable
 	private let retentionStyle: ArticlesDatabase.RetentionStyle
 	private let articlesCache = OSAllocatedUnfairLock(initialState: [String: Article]())
+	// Accessed only on the database queue; the lock provides checked Sendable storage.
+	private let authorFeedIDs = OSAllocatedUnfairLock<[String: Set<String>]?>(initialState: nil)
 
 	private static let logger = Logger(subsystem: Logger.nnwSubsystem, category: "ArticlesTable")
 	private static let signposter = OSSignposter(subsystem: Logger.nnwSubsystem, category: .pointsOfInterest)
@@ -180,6 +182,64 @@ final class ArticlesTable: DatabaseTable, Sendable {
 
 	func fetchArticlesMatchingWithArticleIDsAsync(_ searchString: String, _ articleIDs: Set<String>, _ completion: @escaping ArticleSetResultBlock) {
 		fetchArticlesAsync({ self.fetchArticlesMatchingWithArticleIDs(searchString, articleIDs, $0) }, completion)
+	}
+
+	func feedIDsMatchingAuthorName(_ searchString: String) async throws -> Set<String> {
+		try await withCheckedThrowingContinuation { continuation in
+			queue.runInDatabase { database in
+				do {
+					let names = try self.cachedAuthorFeedIDs(database)
+					var feedIDs = Set<String>()
+					for (name, ids) in names where name.localizedCaseInsensitiveContains(searchString) {
+						feedIDs.formUnion(ids)
+					}
+					continuation.resume(returning: feedIDs)
+				} catch {
+					continuation.resume(throwing: error)
+				}
+			}
+		}
+	}
+
+	/// Must be called on the database queue, alongside article writes (including migration).
+	func invalidateAuthorFeedIDs() {
+		authorFeedIDs.withLock { $0 = nil }
+	}
+
+	private func cachedAuthorFeedIDs(_ database: FMDatabase) throws -> [String: Set<String>] {
+		if let cached = authorFeedIDs.withLock({ $0 }) {
+			return cached
+		}
+		guard let rows = database.executeQuery("SELECT DISTINCT feedID, authors FROM articles;", withArgumentsIn: nil) else {
+			throw database.lastError()
+		}
+		defer {
+			rows.close()
+		}
+
+		var names = [String: Set<String>]()
+		let decoder = JSONDecoder()
+		while rows.next() {
+			guard let feedID = rows.swiftString(forColumn: DatabaseKey.feedID),
+				let json = rows.swiftString(forColumn: DatabaseKey.authors), !json.isEmpty else {
+				continue
+			}
+			// Decode directly so malformed JSON throws rather than caching a partial mapping.
+			let authors = try decoder.decode([Author].self, from: Data(json.utf8))
+			for author in authors {
+				if let name = author.name {
+					names[name, default: []].insert(feedID)
+				}
+			}
+		}
+		// FMDB's nextWithError imports as throwing Void, so check the connection
+		// after next() to distinguish completion from a failed SQLite step.
+		if database.hadError() {
+			throw database.lastError()
+		}
+		let mapping = names
+		authorFeedIDs.withLock { $0 = mapping }
+		return mapping
 	}
 
 	// MARK: - Fetching Articles for Indexer
@@ -564,6 +624,7 @@ final class ArticlesTable: DatabaseTable, Sendable {
 	func emptyCaches() {
 		queue.runInDatabase { _ in
 			self.articlesCache.withLock { $0 = [String: Article]() }
+			self.invalidateAuthorFeedIDs()
 		}
 	}
 
@@ -583,6 +644,7 @@ final class ArticlesTable: DatabaseTable, Sendable {
 		precondition(retentionStyle == .syncSystem)
 
 		queue.runInTransaction { database in
+			self.invalidateAuthorFeedIDs()
 			func deleteOldArticles(cutoffDate: Date) {
 				let sql = "delete from articles where articleID in (select articleID from articles natural join statuses where dateArrived<? and read=1 and starred=0);"
 				let parameters = [cutoffDate] as [Any]
@@ -1010,6 +1072,7 @@ nonisolated private extension ArticlesTable {
 	}
 
 	func saveNewArticles(_ articles: Set<Article>, _ database: FMDatabase) {
+		invalidateAuthorFeedIDs()
 		insertRows(articles.databaseDictionaries(), insertType: .orReplace, in: database)
 	}
 
@@ -1056,6 +1119,7 @@ nonisolated private extension ArticlesTable {
 			return
 		}
 
+		invalidateAuthorFeedIDs()
 		updateRowsWithDictionary(changesDictionary, whereKey: DatabaseKey.articleID, matches: updatedArticle.articleID, database: database)
 	}
 
@@ -1092,6 +1156,7 @@ nonisolated private extension ArticlesTable {
 	}
 
 	func removeArticles(_ articleIDs: Set<String>, _ database: FMDatabase) {
+		invalidateAuthorFeedIDs()
 		deleteRowsWhere(key: DatabaseKey.articleID, equalsAnyValue: Array(articleIDs), in: database)
 	}
 }

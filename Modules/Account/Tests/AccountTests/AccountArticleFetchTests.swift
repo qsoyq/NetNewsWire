@@ -113,7 +113,39 @@ import RSParser
 		XCTAssertTrue(updated.status.read)
 	}
 
-	private func makeParsedItemTestDataFor(numberOfFeeds: Int, numberOfItemsInFeeds: Int) -> [String: Set<ParsedItem>] {
+	func testAuthorFeedSearchExcludesUnsubscribedFeedsEvenWithWarmCache() async throws {
+		let author = ParsedAuthor(name: "九尾", url: nil, avatarURL: nil, emailAddress: nil)
+		let itemsByFeed = makeParsedItemTestDataFor(numberOfFeeds: 2, numberOfItemsInFeeds: 2, authors: [author])
+		let subscribedFeed = account.createFeed(with: "Subscribed", url: "https://example.com/feed/0", feedID: "feed/0", homePageURL: nil)
+		account.addFeedToTreeAtTopLevel(subscribedFeed)
+		_ = await account.database.updateAsync(feedIDsAndItems: itemsByFeed, defaultRead: false)
+
+		let matching = try await account.feedIDsMatchingAuthorName("九尾")
+		XCTAssertEqual(matching, ["feed/0"])
+
+		account.removeFeedFromTreeAtTopLevel(subscribedFeed)
+		let afterUnsubscribing = try await account.feedIDsMatchingAuthorName("九尾")
+		XCTAssertTrue(afterUnsubscribing.isEmpty)
+
+		account.addFeedToTreeAtTopLevel(subscribedFeed)
+		let afterResubscribing = try await account.feedIDsMatchingAuthorName("九尾")
+		XCTAssertEqual(afterResubscribing, ["feed/0"])
+	}
+
+	func testAuthorFeedSearchHonorsCancellation() async throws {
+		let task = Task { @MainActor in
+			withUnsafeCurrentTask { $0?.cancel() }
+			return try await self.account.feedIDsMatchingAuthorName("九尾")
+		}
+		do {
+			_ = try await task.value
+			XCTFail("Expected a cancelled author search to throw")
+		} catch is CancellationError {
+			// Expected: cancelled requests must not publish results.
+		}
+	}
+
+	private func makeParsedItemTestDataFor(numberOfFeeds: Int, numberOfItemsInFeeds: Int, authors: Set<ParsedAuthor>? = nil) -> [String: Set<ParsedItem>] {
 		Dictionary(uniqueKeysWithValues: (0..<numberOfFeeds).map { feedIndex in
 			let feedID = "feed/\(feedIndex)"
 			let items = (0..<numberOfItemsInFeeds).map { index in
@@ -133,7 +165,7 @@ import RSParser
 					bannerImageURL: nil,
 					datePublished: nil,
 					dateModified: nil,
-					authors: nil,
+					authors: authors,
 					tags: nil,
 					attachments: nil)
 			}

@@ -1436,12 +1436,21 @@ struct SidebarItemNode: Hashable, Sendable {
 
 	}
 
-	func searchFeeds(byAuthor searchString: String) -> [Feed] {
+	func searchFeeds(byAuthor searchString: String) async throws -> [Feed] {
 		let query = searchString.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard !query.isEmpty else { return [] }
+		guard !query.isEmpty else {
+			return []
+		}
+		var articleFeedKeys = Set<String>()
+		for account in AccountManager.shared.sortedActiveAccounts {
+			try Task.checkCancellation()
+			let feedIDs = try await account.feedIDsMatchingAuthorName(query)
+			articleFeedKeys.formUnion(feedIDs.map { "\(account.accountID):\($0)" })
+		}
+		try Task.checkCancellation()
+		// Re-read subscriptions after awaiting so removed feeds/accounts cannot reappear.
 		let feeds = AccountManager.shared.sortedActiveAccounts.flatMap { $0.flattenedFeeds() }
 		let uniqueFeeds = Dictionary(uniqueKeysWithValues: feeds.map { ("\($0.accountID):\($0.feedID)", $0) }).values
-		let articleFeedKeys = Set(AccountManager.shared.fetchArticles(.searchAuthors(query)).map { "\($0.accountID):\($0.feedID)" })
 		return uniqueFeeds
 			.filter { feed in
 				let feedAuthorMatches = feed.authors?.contains { author in

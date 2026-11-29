@@ -934,6 +934,14 @@ public enum FetchType {
 		}
 	}
 
+	/// Finds subscribed feeds by article author without loading Article objects.
+	public func feedIDsMatchingAuthorName(_ searchString: String) async throws -> Set<String> {
+		try Task.checkCancellation()
+		let feedIDs = try await database.feedIDsMatchingAuthorName(searchString)
+		try Task.checkCancellation()
+		return feedIDs.intersection(flattenedFeedsIDs)
+	}
+
 	/// Asynchronously fetches articles for the given feeds in SQLite-safe batches.
 	public func fetchArticlesAsync(feedIDs: Set<String>) async throws -> Set<Article> {
 		try await fetchArticleBatches(feedIDs: feedIDs, unreadOnly: false)

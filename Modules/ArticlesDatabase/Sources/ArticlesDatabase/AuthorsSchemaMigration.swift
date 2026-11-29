@@ -25,6 +25,7 @@ struct AuthorsSchemaMigration: Sendable {
 
 	let accountID: String
 	let queue: DatabaseQueue
+	let invalidateAuthorFeedIDs: @Sendable () -> Void
 
 	private static let logger = Logger(subsystem: Logger.nnwSubsystem, category: "AuthorsSchemaMigration")
 
@@ -104,6 +105,7 @@ private extension AuthorsSchemaMigration {
 					continuation.resume()
 					return
 				}
+				invalidateAuthorFeedIDs()
 				database.beginTransaction()
 				for (articleID, authors) in authorsByArticleID {
 					guard !authors.isEmpty, let json = authors.json() else {

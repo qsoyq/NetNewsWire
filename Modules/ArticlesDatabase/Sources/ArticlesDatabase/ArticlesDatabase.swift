@@ -94,8 +94,10 @@ public struct ArticleCounts: Sendable {
 
 		// Backfill the authors JSON column cooperatively, yielding between batches
 		// so that other database work (fetches, etc.) can interleave.
-		Task.detached { [accountID, queue] in
-			let migration = AuthorsSchemaMigration(accountID: accountID, queue: queue)
+		Task.detached { [accountID, queue, articlesTable] in
+			let migration = AuthorsSchemaMigration(accountID: accountID, queue: queue, invalidateAuthorFeedIDs: {
+				articlesTable.invalidateAuthorFeedIDs()
+			})
 			await migration.run()
 		}
 	}
@@ -166,6 +168,13 @@ public struct ArticleCounts: Sendable {
 	public func fetchArticlesMatching(searchString: String, feedIDs: Set<String>) -> Set<Article> {
 		Self.logger.debug("ArticlesDatabase: \(#function, privacy: .public) \(self.accountID, privacy: .public)")
 		return articlesTable.fetchArticlesMatching(searchString, feedIDs)
+	}
+
+	/// Returns feed IDs whose articles have an author name containing the search string.
+	/// Matches names only, using localized case-insensitive substring matching.
+	/// Database reads, JSON decoding, and cached-name matching run on the database queue.
+	public func feedIDsMatchingAuthorName(_ searchString: String) async throws -> Set<String> {
+		try await articlesTable.feedIDsMatchingAuthorName(searchString)
 	}
 
 	public func fetchArticlesMatchingAuthorName(searchString: String, feedIDs: Set<String>) -> Set<Article> {
