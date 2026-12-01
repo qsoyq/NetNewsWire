@@ -120,10 +120,7 @@ struct AppDelegate { func resumeDatabaseProcessingIfNecessary() {} }
 let appDelegate = AppDelegate()
 enum StatusKey { case read }
 func markArticles(_ articles: Set<Article>, statusKey: StatusKey, flag: Bool) { articles.forEach { $0.read = flag } }
-enum ArticleMediaLog {
-    enum Level { case warning, info }
-    static func log(_ level: Level, operation: String, message: String) {}
-}
+enum ErrorLogLevel { case warning, info }
 @MainActor final class Harness {
     var player: AVPlayer? = AVPlayer()
     var coordinator: SceneCoordinator? = SceneCoordinator()
@@ -139,14 +136,19 @@ enum ArticleMediaLog {
     var consecutiveFailures = 0
     var attemptResolved = false
     var playbackRequested = true
+    var loggedBlockedFailure = false
     var pipReplacementStart: PiPReplacementStart?
     var ignoredPauseRequestID: Int?
     var resumePosition: Double = 0
     var retryTask: Task<Void, Never>?
     var canRecoverPlayback = true
     var canContinuePlayback: Bool { canRecoverPlayback }
+    var continuationDiagnosticState = ""
+    var playbackDiagnosticState = ""
     var finished = false
-    func installPlaybackItem(_ item: AVPlayerItem, restoring position: Double = 0) {
+    func cancelPiPStartupCheck() {}
+    func logPlaybackEvent(_ operation: String, level: ErrorLogLevel = .info, details: String) {}
+    func installPlaybackItem(_ item: AVPlayerItem, restoring position: Double = 0, source: PlaybackItemSource = .article) {
         retryTask?.cancel()
         retryTask = nil
         playbackRequestID += 1
@@ -164,12 +166,13 @@ enum ArticleMediaLog {
         if !preservePiPReplacementStart { pipReplacementStart = nil }
         recovery.suspend()
     }
-    func finishPlaybackSession() { finished = true }
+    func finishPlaybackSession(reason: String) { finished = true }
     static func extractFirstVideoURL(from html: String?) -> URL? { URL(string: "http://127.0.0.1:1/test.mp4") }
     ${method('static func isCurrentPlaybackItem(')}
     ${method('private func handlePlaybackFailure(')}
     ${method('enum PlaybackFailureAction:')}
     ${method('enum PiPReplacementStart {')}
+    ${method('enum PlaybackItemSource:')}
     ${method('static func playbackFailureAction(')}
     ${method('static func isNotFound(')}
     ${method('private func skipNotFoundVideo(')}

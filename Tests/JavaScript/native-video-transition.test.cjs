@@ -67,7 +67,11 @@ final class Manager {
     var playbackURL: URL?
     var recoveryCancelled = false
     func cancelRecovery() { recoveryCancelled = true }
-    func logPlaybackDiagnostics(for item: Int, event: String) {}
+    func removePlayerViewController() -> PlayerController? {
+        defer { playerViewController = nil }
+        return playerViewController
+    }
+    func logPlaybackDiagnostics(for item: Int, event: String, details: String = "") {}
     func removeEndObserver() { observing = false }
     ${finish}
     func didDismiss(_ playerViewController: PlayerController) { ${dismissalGuard} }
@@ -75,7 +79,7 @@ final class Manager {
 let manager = Manager()
 let oldController = manager.playerViewController!
 var navigations = 0
-manager.finishPlaybackSession {
+manager.finishPlaybackSession(reason: "test") {
     precondition(manager.player?.currentItem == nil)
     precondition(manager.currentArticleID == nil && manager.playbackArticles.isEmpty)
     precondition(!manager.observing && manager.playerViewController == nil)
@@ -97,12 +101,12 @@ precondition(manager.player?.currentItem == 2 && manager.currentArticleID == "se
 let noPresentation = Manager()
 noPresentation.playerViewController = nil
 var immediate = false
-noPresentation.finishPlaybackSession { immediate = true }
+noPresentation.finishPlaybackSession(reason: "test") { immediate = true }
 precondition(immediate && noPresentation.player?.currentItem == nil)
 let pip = Manager()
 pip.isPiPActive = true
 let pipController = pip.playerViewController!
-pip.finishPlaybackSession()
+pip.finishPlaybackSession(reason: "test")
 precondition(!pipController.dismissed && pip.playerViewController === pipController)
 
 final class View { var window: Int? = 1 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import Articles
+import ErrorLog
 import os
 import RSParser
 import Testing
@@ -312,7 +313,19 @@ import XCTest
 		window.rootViewController = presenter
 		window.makeKeyAndVisible()
 		let manager = VideoPlayerManager()
+		let originalLogLevel = AppDefaults.shared.errorLogLevel
+		AppDefaults.shared.errorLogLevel = .info
+		let captured = OSAllocatedUnfairLock(initialState: [ErrorLogEntry]())
+		let observer = NotificationCenter.default.addObserver(forName: .appDidEncounterError, object: nil, queue: nil) { notification in
+			guard let entry = ErrorLogEntry(notification: notification),
+				entry.errorMessage.contains("articleID=pip-close ") || entry.errorMessage.contains("articleID=new-playback ") else {
+				return
+			}
+			captured.withLock { $0.append(entry) }
+		}
 		defer {
+			NotificationCenter.default.removeObserver(observer)
+			AppDefaults.shared.errorLogLevel = originalLogLevel
 			manager.stop()
 			window.isHidden = true
 			previous?.makeKeyAndVisible()
@@ -331,12 +344,35 @@ import XCTest
 		manager.playerViewControllerDidStopPictureInPicture(controller)
 		try await waitUntil { !manager.hasPlayback(in: article) }
 		XCTAssertNil(controller.player?.currentItem)
+		let entries = captured.withLock { $0 }
+		let stopped = try XCTUnwrap(entries.first { $0.operation == "Native video PiP" && $0.errorMessage.contains("event=did-stop") })
+		let finished = try XCTUnwrap(entries.first { $0.operation == "Native video state" && $0.errorMessage.contains("event=finish-session") })
+		XCTAssertTrue(stopped.errorMessage.contains("restoration_requested=false"))
+		XCTAssertTrue(stopped.errorMessage.contains("finish=true"))
+		XCTAssertEqual(stopped.errorMessage.split(separator: " ").prefix(2), finished.errorMessage.split(separator: " ").prefix(2))
+		let export = ErrorLogTextFormatter.diagnosticsText(entries: entries, header: "NetNewsWire Diagnostics")
+		XCTAssertTrue(export.contains("Article Media — Native video PiP:"))
+		XCTAssertTrue(export.contains("reason=pip-stopped"))
 		let next = autoplayArticle("new-playback")
 		manager.play(url: fixture, article: next, from: presenter)
 		let nextController = try XCTUnwrap(presenter.presentedViewController as? AVPlayerViewController)
 		try await waitUntil { !nextController.isBeingPresented }
+		manager.playerViewControllerWillStartPictureInPicture(nextController)
+		manager.playerViewControllerWillStopPictureInPicture(controller)
 		manager.playerViewControllerDidStopPictureInPicture(controller)
-		await Task.yield()
+		manager.playerViewController(controller, failedToStartPictureInPictureWithError: NSError(domain: "Test", code: 1))
+		XCTAssertTrue(manager.isPiPActive, "Stale PiP callbacks must not change the current controller's PiP state")
+		manager.playerViewControllerDidStartPictureInPicture(nextController)
+		try await waitUntil {
+			captured.withLock { entries in
+				entries.contains { $0.operation == "Native video PiP" && $0.errorMessage.contains("event=did-start") }
+			}
+		}
+		let started = try XCTUnwrap(captured.withLock { entries in
+			entries.first { $0.operation == "Native video PiP" && $0.errorMessage.contains("event=did-start") }
+		})
+		XCTAssertTrue(started.errorMessage.contains("articleID=new-playback "))
+		XCTAssertTrue(started.errorMessage.contains("pip_stopping=false"), "A stale will-stop must not suppress startup for the current player")
 		XCTAssertTrue(manager.hasPlayback(in: next), "An old PiP callback must not end a new session")
 		XCTAssertNotNil(nextController.player?.currentItem)
 	}

@@ -26,14 +26,16 @@ const methods = [
     'private func handleAudioInterruption(', 'private func resumePendingVideoEnd(',
     'private func handleExplicitPlaybackResume(',
     'private func cancelRecovery(', 'private func installPlaybackItem(',
-    'private func requestPlayback(', 'private func startPiPReplacementIfReady(', 'private func restorePlaybackPosition(',
+    'private func requestPlayback(', 'private func startPiPReplacementIfReady(',
+    'private func schedulePiPStartupCheck(', 'private func cancelPiPStartupCheck(', 'private func restorePlaybackPosition(',
     'private func samplePlayback(', 'private func commitPlaybackProgress(',
     'private func suspendRecovery(', 'private func handlePlaybackFailure(',
-    'enum PlaybackFailureAction:', 'enum ExplicitZeroRateAction:', 'enum PiPReplacementStart {',
+    'enum PlaybackFailureAction:', 'enum ExplicitZeroRateAction:', 'enum PiPReplacementStart {', 'enum PlaybackItemSource:',
     'static func playbackFailureAction(', 'static func explicitZeroRateAction(', 'static func isNotFound(',
     'private func skipNotFoundVideo(',
     'private func startNextVideo(', 'private func observePlayerItemEnd(',
     'private func removeEndObserver(', 'private func observePlaybackDiagnostics(',
+    'private func logPlaybackEvent(', 'private var playbackDiagnosticState:', 'private func logPlaybackDiagnostics(',
     'private func handleVideoEnded(', 'enum PlaybackEndAction:',
     'static func playbackEndAction(', 'static func isCurrentPlaybackItem(',
     'private func nextArticleForPlayback('
@@ -87,15 +89,25 @@ struct AppDelegate { func resumeDatabaseProcessingIfNecessary() {} }
 let appDelegate = AppDelegate()
 enum StatusKey { case read }
 func markArticles(_ articles: Set<Article>, statusKey: StatusKey, flag: Bool) { articles.forEach { $0.read = flag } }
+enum ErrorLogLevel { case warning, info, error }
 enum ArticleMediaLog {
-    enum Level { case warning, info }
-    static func log(_ level: Level, operation: String, message: String) { print("LOG \\(operation) \\(message)") }
+    static func log(_ level: ErrorLogLevel, operation: String, message: String) { print("LOG [\\(level)] \\(operation) \\(message)") }
 }
 typealias NotificationActionLog = ArticleMediaLog
 struct DiagnosticLogger { func info(_ message: String) {} }
+final class HandoffPlayer: AVPlayer, @unchecked Sendable {
+    var playsToDrop = 0
+    override func play() {
+        guard playsToDrop == 0 else {
+            playsToDrop -= 1
+            return
+        }
+        super.play()
+    }
+}
 @MainActor final class Harness {
     static let logger = DiagnosticLogger()
-    var player: AVPlayer? = AVPlayer()
+    var player: HandoffPlayer? = HandoffPlayer()
     var coordinator: SceneCoordinator? = SceneCoordinator()
     var playbackArticles = [Article("A"), Article("B"), Article("C")]
     var playbackIndex: Int?
@@ -104,6 +116,10 @@ struct DiagnosticLogger { func info(_ message: String) {} }
     var pendingPlaybackArticle: Article?
     var playbackURL: URL?
     var playbackSessionID = UUID()
+    var playbackLogSequence = 0
+    var playbackItemSource: PlaybackItemSource = .article
+    var loggedBlockedFailure = false
+    var loggedStartupWithoutProgress = false
     var playbackRequestID = 0
     var playbackRequestStartUptime: TimeInterval = 0
     var recovery = VideoPlaybackRecovery()
@@ -111,7 +127,9 @@ struct DiagnosticLogger { func info(_ message: String) {} }
     var attemptResolved = false
     var playbackRequested = false
     var pipReplacementStart: PiPReplacementStart?
-    var canStartPiPReplacement: Bool { canContinuePlayback }
+    var canStartPiPReplacement: Bool { canContinuePlayback && !isPiPStopping }
+    var canConfirmPiPStartup: Bool { canRecoverPlayback && !isPiPStopping }
+    var continuationDiagnosticState = ""
     var ignoredPauseRequestID: Int?
     var resumePosition: Double = 0
     var pendingSeekPosition: Double?
@@ -120,15 +138,16 @@ struct DiagnosticLogger { func info(_ message: String) {} }
     var pendingVideoEnd = false
     var recoveryTask: Task<Void, Never>?
     var retryTask: Task<Void, Never>?
+    var pipStartupCheckTask: Task<Void, Never>?
     var isPiPActive = true
+    var isPiPStopping = false
     var endObserver: NSObjectProtocol?
     var playerItemStatusObservation: NSKeyValueObservation?
     var playerTimeControlObservation: NSKeyValueObservation?
     var playbackDiagnosticObservers = [NSObjectProtocol]()
     var finished = false
     static func extractFirstVideoURL(from html: String?) -> URL? { URL(fileURLWithPath: "${videoPath}") }
-    func logPlaybackDiagnostics(for item: AVPlayerItem, event: String, error: Error? = nil) {}
-    func finishPlaybackSession(animated: Bool = true, completion: (() -> Void)? = nil) {
+    func finishPlaybackSession(reason: String, animated: Bool = true, completion: (() -> Void)? = nil) {
         finished = true
         cancelRecovery()
         removeEndObserver()
@@ -186,6 +205,108 @@ function run(scenario) {
 
 test('production AVPlayer observers continue three background videos without article navigation', () => {
     assert.match(run(''), /three background videos finished exactly once/);
+});
+
+test('a not-found handoff records the parent request, ready play command and actual progress', () => {
+    const output = run(`
+    let unavailable = manager.player!.currentItem!
+    let error = NSError(domain: "CoreMediaErrorDomain", code: -12938)
+    manager.handlePlaybackFailure(unavailable, reason: "failed-to-end", error: error)
+    precondition(manager.currentArticleID == "B" && manager.playbackRequested)
+    manager.handlePlaybackFailure(unavailable, reason: "late-failure", error: error)
+    precondition(manager.playbackRequestID == 2)
+    `);
+    const [skip, installed, play, progress] = [
+        /request=1 .*articleID=A .*action=skip-not-found reason=failed-to-end reported_http_404=false/,
+        /request=2 .*articleID=B origin=skip-not-found .*event=item-installed previous_request=1/,
+        /request=2 .*articleID=B .*event=play-command item_status=1 .*trigger=replacement-ready-/,
+        /request=2 .*articleID=B .*event=first-progress .*progress=true/
+    ].map(pattern => {
+        const line = output.split('\n').find(line => pattern.test(line));
+        assert.ok(line, `Missing ${pattern} in:\n${output}`);
+        const [, session, sequence] = /session=([^ ]+) request=\d+ seq=(\d+)/.exec(line);
+        return { session, sequence: Number(sequence) };
+    });
+    assert.ok([installed, play, progress].every(event => event.session === skip.session));
+    assert.ok(skip.sequence < installed.sequence && installed.sequence < play.sequence && play.sequence < progress.sequence);
+    assert.doesNotMatch(output, /trigger=pip-startup-retry/);
+    assert.match(output, /three background videos finished exactly once/);
+});
+
+function dropHandoffStart(count) {
+    return `
+    let player = manager.player!
+    let unavailable = player.currentItem!
+    player.playsToDrop = ${count}
+    manager.handlePlaybackFailure(unavailable, reason: "failed-to-end", error: NSError(domain: "CoreMediaErrorDomain", code: -12938))
+    for _ in 0..<100 {
+        if manager.pipStartupCheckTask != nil { break }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    precondition(manager.playbackRequestID == 2 && manager.pipStartupCheckTask != nil)
+    precondition(player.currentItem?.status == .readyToPlay && player.timeControlStatus == .paused)
+    `;
+}
+
+test('dropped ready play gets one startup retry and continues the same request', () => {
+    const output = run(dropHandoffStart(1));
+    assert.equal((output.match(/trigger=pip-startup-retry/g) ?? []).length, 1, output);
+    assert.match(output, /\[warning\].*request=2 .*articleID=B .*event=play-command .*trigger=pip-startup-retry/);
+    assert.match(output, /request=2 .*articleID=B .*event=first-progress/);
+    assert.match(output, /three background videos finished exactly once/);
+});
+
+test('a second dropped play does not retry again or mark the replacement read', () => {
+    const output = run(`${dropHandoffStart(2)}
+    try? await Task.sleep(for: .milliseconds(1100))
+    precondition(player.playsToDrop == 0 && player.timeControlStatus == .paused)
+    precondition(manager.pipStartupCheckTask == nil && manager.playbackRequestID == 2 && !manager.playbackArticles[1].read)
+    exit(0)
+    `);
+    assert.equal((output.match(/trigger=pip-startup-retry/g) ?? []).length, 1, output);
+});
+
+test('explicit pause, interruption, PiP closing and request replacement suppress startup retry', () => {
+    for (const cancel of [
+        `NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player,
+            userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue])
+        precondition(manager.pipStartupCheckTask == nil, "Pause must cancel before the queued rate handler runs")`,
+        'manager.handleAudioInterruption(began: true, shouldResume: false)',
+        'manager.isPiPStopping = true',
+        'AppDefaults.shared.pipAutoPlayNextVideo = false',
+        `manager.installPlaybackItem(AVPlayerItem(url: URL(fileURLWithPath: "${videoPath}")))`
+    ]) {
+        const output = run(`${dropHandoffStart(1)}
+        ${cancel}
+        try? await Task.sleep(for: .milliseconds(300))
+        precondition(player.timeControlStatus == .paused && manager.pipStartupCheckTask == nil)
+        exit(0)
+        `);
+        assert.doesNotMatch(output, /trigger=pip-startup-retry/, cancel);
+    }
+});
+
+test('a ready but paused PiP handoff warns once without changing playback', () => {
+    const output = run(`
+    manager.player?.pause()
+    let replacement = AVPlayerItem(url: URL(fileURLWithPath: "${videoPath}"))
+    manager.installPlaybackItem(replacement, source: .skipNotFound)
+    for _ in 0..<100 {
+        if replacement.status == .readyToPlay { break }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    precondition(replacement.status == .readyToPlay && manager.player?.timeControlStatus == .paused)
+    manager.playbackRequested = true
+    manager.playbackRequestStartUptime -= 6
+    manager.samplePlayback(replacement)
+    manager.samplePlayback(replacement)
+    precondition(manager.player?.timeControlStatus == .paused && manager.playbackRequestID == 2)
+    precondition(manager.playbackRequested && !manager.recovery.hasProgress && manager.retryTask == nil)
+    exit(0)
+    `);
+    const warnings = output.split('\n').filter(line => line.includes('event=pip-startup-paused-without-progress '));
+    assert.equal(warnings.length, 1, output);
+    assert.match(warnings[0], /\[warning\].*request=2 .*event=pip-startup-paused-without-progress item_status=1 time_control=0 .*requested=true .*progress=false/);
 });
 
 test('explicit playback after an interruption clears stale state and preserves background continuation', () => {
