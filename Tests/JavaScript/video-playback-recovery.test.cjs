@@ -141,12 +141,18 @@ enum ErrorLogLevel { case warning, info }
     var ignoredPauseRequestID: Int?
     var resumePosition: Double = 0
     var retryTask: Task<Void, Never>?
+    var pendingRetryDelay: TimeInterval?
     var canRecoverPlayback = true
     var canContinuePlayback: Bool { canRecoverPlayback }
+    var canConfirmPiPStartup: Bool { canRecoverPlayback }
     var continuationDiagnosticState = ""
     var playbackDiagnosticState = ""
     var finished = false
     func cancelPiPStartupCheck() {}
+    func cancelPiPLookahead() {}
+    func requestPiPHandoff(to candidate: PiPCandidate, source: PlaybackItemSource) {
+        startNextVideo(candidate, preparedAsset: AVURLAsset(url: candidate.url), source: source)
+    }
     func logPlaybackEvent(_ operation: String, level: ErrorLogLevel = .info, details: String) {}
     func installPlaybackItem(_ item: AVPlayerItem, restoring position: Double = 0, source: PlaybackItemSource = .article) {
         retryTask?.cancel()
@@ -170,15 +176,23 @@ enum ErrorLogLevel { case warning, info }
     static func extractFirstVideoURL(from html: String?) -> URL? { URL(string: "http://127.0.0.1:1/test.mp4") }
     ${method('static func isCurrentPlaybackItem(')}
     ${method('private func handlePlaybackFailure(')}
+    ${method('private func schedulePlaybackRetry(')}
+    ${method('private func pauseForPiPRecovery(')}
     ${method('enum PlaybackFailureAction:')}
     ${method('enum PiPReplacementStart {')}
     ${method('enum PlaybackItemSource:')}
     ${method('static func playbackFailureAction(')}
     ${method('static func isNotFound(')}
     ${method('private func skipNotFoundVideo(')}
+    ${method('private struct PiPCandidate {')}
+    ${method('private func nextPiPCandidate(')}
     ${method('private func nextArticleForPlayback(')}
     ${method('private func startNextVideo(')}
     ${method('private func commitPlaybackProgress(')}
+    func installInitialVideo(_ article: Article) {
+        let url = Self.extractFirstVideoURL(from: article.body)!
+        startNextVideo(PiPCandidate(article: article, url: url), preparedAsset: AVURLAsset(url: url), source: .article)
+    }
     func exhaustCurrent() -> AVPlayerItem {
         precondition(recovery.retryDelay() == 1)
         precondition(recovery.retryDelay() == 3)
@@ -189,7 +203,7 @@ Task { @MainActor in
     let manager = Harness()
     let b = manager.playbackArticles[1]
     let c = manager.playbackArticles[2]
-    manager.startNextVideo(b, url: Harness.extractFirstVideoURL(from: b.body)!)
+    manager.installInitialVideo(b)
     let failed = manager.exhaustCurrent()
     manager.handlePlaybackFailure(failed, reason: "test")
     precondition(manager.currentArticleID == "C" && manager.consecutiveFailures == 1)
@@ -200,7 +214,7 @@ Task { @MainActor in
     precondition(c.read && !b.read && manager.coordinator?.currentArticle === c)
     manager.commitPlaybackProgress()
     let limit = Harness()
-    limit.startNextVideo(limit.playbackArticles[0], url: Harness.extractFirstVideoURL(from: "video")!)
+    limit.installInitialVideo(limit.playbackArticles[0])
     for _ in 0..<3 {
         let item = limit.exhaustCurrent()
         limit.handlePlaybackFailure(item, reason: "test")
@@ -208,13 +222,13 @@ Task { @MainActor in
     precondition(limit.currentArticleID == "C" && limit.consecutiveFailures == 3)
     precondition(limit.recovery.isSuspended && limit.playbackArticles.allSatisfy { !$0.read })
     let offline = Harness()
-    offline.startNextVideo(offline.playbackArticles[0], url: Harness.extractFirstVideoURL(from: "video")!)
+    offline.installInitialVideo(offline.playbackArticles[0])
     NetworkMonitor.shared.isConnected = false
     offline.handlePlaybackFailure(offline.player!.currentItem!, reason: "offline")
     precondition(offline.currentArticleID == "A" && offline.recovery.isSuspended && offline.recovery.retries == 0)
     NetworkMonitor.shared.isConnected = true
     let disabled = Harness()
-    disabled.startNextVideo(disabled.playbackArticles[0], url: Harness.extractFirstVideoURL(from: "video")!)
+    disabled.installInitialVideo(disabled.playbackArticles[0])
     disabled.canRecoverPlayback = false
     disabled.handlePlaybackFailure(disabled.player!.currentItem!, reason: "disabled")
     precondition(disabled.currentArticleID == "A" && !disabled.attemptResolved && disabled.recovery.retries == 0)

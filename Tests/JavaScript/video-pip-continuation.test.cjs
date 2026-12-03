@@ -2,7 +2,9 @@ const assert = require('node:assert/strict');
 const { readFileSync, mkdtempSync, writeFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
+const { promisify } = require('node:util');
+const http = require('node:http');
 const { test } = require('node:test');
 
 const source = readFileSync(resolve(__dirname, '../../iOS/Article/VideoPlayerManager.swift'), 'utf8');
@@ -28,12 +30,17 @@ const methods = [
     'private func cancelRecovery(', 'private func installPlaybackItem(',
     'private func requestPlayback(', 'private func startPiPReplacementIfReady(',
     'private func schedulePiPStartupCheck(', 'private func cancelPiPStartupCheck(', 'private func restorePlaybackPosition(',
+    'private func playFromRecoverySeekIfEligible(', 'private func schedulePlaybackRetry(',
     'private func samplePlayback(', 'private func commitPlaybackProgress(',
-    'private func suspendRecovery(', 'private func handlePlaybackFailure(',
+    'private func suspendRecovery(', 'private func handlePlaybackFailure(', 'private func pauseForPiPRecovery(',
     'enum PlaybackFailureAction:', 'enum ExplicitZeroRateAction:', 'enum PiPReplacementStart {', 'enum PlaybackItemSource:',
     'static func playbackFailureAction(', 'static func explicitZeroRateAction(', 'static func isNotFound(',
     'private func skipNotFoundVideo(',
-    'private func startNextVideo(', 'private func observePlayerItemEnd(',
+    'private struct PiPCandidate {', 'private struct PiPLookahead {', 'private enum PiPPreparationResult:',
+    'private func nextPiPCandidate(', 'private func prepareNextPiPVideo(', 'private func requestPiPHandoff(',
+    'private func advancePiPLookahead(', 'private func finishPiPPreparation(',
+    'private func cancelPiPPreparation(', 'private func cancelPiPLookahead(',
+    'private func startNextVideo(', 'private func observePlayerItemEnd(', 'private func cancelEndedHandoffIfRewound(',
     'private func removeEndObserver(', 'private func observePlaybackDiagnostics(',
     'private func logPlaybackEvent(', 'private var playbackDiagnosticState:', 'private func logPlaybackDiagnostics(',
     'private func handleVideoEnded(', 'enum PlaybackEndAction:',
@@ -50,7 +57,7 @@ ${policy}
 final class Article: Hashable {
     let articleID: String
     let accountID = "account"
-    let body: String? = "video"
+    var body: String? = "video"
     var read = false
     init(_ id: String) { articleID = id }
     static func == (lhs: Article, rhs: Article) -> Bool { lhs === rhs }
@@ -105,6 +112,14 @@ final class HandoffPlayer: AVPlayer, @unchecked Sendable {
         super.play()
     }
 }
+final class ControlledSeekItem: AVPlayerItem, @unchecked Sendable {
+    var seekCompletion: (@Sendable (Bool) -> Void)?
+    var seekPositions: [Double] = []
+    override func seek(to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime, completionHandler: (@Sendable (Bool) -> Void)?) {
+        seekPositions.append(time.seconds)
+        seekCompletion = completionHandler
+    }
+}
 @MainActor final class Harness {
     static let logger = DiagnosticLogger()
     var player: HandoffPlayer? = HandoffPlayer()
@@ -134,11 +149,20 @@ final class HandoffPlayer: AVPlayer, @unchecked Sendable {
     var resumePosition: Double = 0
     var pendingSeekPosition: Double?
     var seekingForRecovery = false
+    var playAfterRecoverySeek = false
     var audioInterrupted = false
+    var recoverySuspendedByInterruption = false
     var pendingVideoEnd = false
+    var endedVideoPosition: Double?
+    var playbackIntentVersion = 0
     var recoveryTask: Task<Void, Never>?
     var retryTask: Task<Void, Never>?
+    var pendingRetryDelay: TimeInterval?
     var pipStartupCheckTask: Task<Void, Never>?
+    var pipLookahead: PiPLookahead?
+    var pipPreparationTask: Task<Void, Never>?
+    var pipPreparingAsset: AVURLAsset?
+    var triedPiPLookahead = false
     var isPiPActive = true
     var isPiPStopping = false
     var endObserver: NSObjectProtocol?
@@ -146,20 +170,43 @@ final class HandoffPlayer: AVPlayer, @unchecked Sendable {
     var playerTimeControlObservation: NSKeyValueObservation?
     var playbackDiagnosticObservers = [NSObjectProtocol]()
     var finished = false
-    static func extractFirstVideoURL(from html: String?) -> URL? { URL(fileURLWithPath: "${videoPath}") }
+    static func extractFirstVideoURL(from html: String?) -> URL? {
+        guard let html else { return nil }
+        return html == "video" ? URL(fileURLWithPath: "${videoPath}") : URL(string: html)
+    }
     func finishPlaybackSession(reason: String, animated: Bool = true, completion: (() -> Void)? = nil) {
         finished = true
         cancelRecovery()
         removeEndObserver()
         completion?()
     }
+    func playInitialVideo(_ url: URL) {
+        let article = playbackArticles[0]
+        article.read = true
+        autoplaySession.begin(article)
+        playbackIndex = 0
+        currentArticleID = article.articleID
+        playbackURL = url
+        let item = AVPlayerItem(url: url)
+        installPlaybackItem(item)
+        requestPlayback(for: item)
+    }
     ${methods}
 }
 Task { try? await Task.sleep(for: .seconds(12)); print("TIMEOUT"); exit(2) }
+@MainActor func waitUntil(seconds: Double = 5, _ predicate: () -> Bool) async {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(seconds)
+    while clock.now < deadline {
+        if predicate() { return }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    preconditionFailure("Timed out waiting for playback state")
+}
 Task { @MainActor in
     let manager = Harness()
     manager.player?.isMuted = true
-    manager.startNextVideo(manager.playbackArticles[0], url: URL(fileURLWithPath: "${videoPath}"))
+    manager.playInitialVideo(URL(fileURLWithPath: "${videoPath}"))
     ${scenario}
     for _ in 0..<100 {
         if manager.finished { break }
@@ -203,6 +250,209 @@ function run(scenario) {
     }
 }
 
+async function runWithCandidates(scenario) {
+    const directory = mkdtempSync(join(tmpdir(), 'nnw-pip-candidates-'));
+    const fixture = readFileSync(videoPath);
+    const requests = [];
+    let restored = false;
+    const server = http.createServer((req, res) => {
+        requests.push(req.url);
+        res.setHeader('Cache-Control', 'no-store');
+        if (req.url === '/restore') {
+            restored = true;
+            res.end('ok');
+            return;
+        }
+        if (req.url.startsWith('/missing')) {
+            res.writeHead(404).end();
+            return;
+        }
+        if (!restored && req.url === '/stalled.mp4') return;
+        if (!restored && req.url === '/unavailable.mp4') {
+            res.writeHead(503).end();
+            return;
+        }
+        const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+        const start = range ? Number(range[1]) : 0;
+        const end = range?.[2] ? Math.min(Number(range[2]), fixture.length - 1) : fixture.length - 1;
+        if (start > end) {
+            res.writeHead(416).end();
+            return;
+        }
+        const headers = { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 };
+        if (range) headers['Content-Range'] = `bytes ${start}-${end}/${fixture.length}`;
+        const sendVideo = () => res.writeHead(range ? 206 : 200, headers).end(fixture.subarray(start, end + 1));
+        if (req.url === '/slow.mp4' && requests.indexOf(req.url) === requests.length - 1) {
+            const timer = setTimeout(sendVideo, 4000);
+            res.on('close', () => clearTimeout(timer));
+        } else {
+            sendVideo();
+        }
+    });
+    try {
+        await new Promise((done, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', done); });
+        const base = `http://127.0.0.1:${server.address().port}`;
+        const file = join(directory, 'main.swift');
+        writeFileSync(file, harness(scenario(base)));
+        const { stdout } = await promisify(execFile)('swift', ['-suppress-warnings', file], { encoding: 'utf8', timeout: 30000 });
+        return { stdout, requests };
+    } catch (error) {
+        throw new Error(`${error.message}\n${error.stdout ?? ''}`, { cause: error });
+    } finally {
+        server.closeAllConnections();
+        await new Promise(done => server.close(done));
+        rmSync(directory, { recursive: true, force: true });
+    }
+}
+
+test('lookahead filters confirmed 404s before natural end without replacing the live item', async () => {
+    const { stdout, requests } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    let b = manager.playbackArticles[1]
+    let text = Article("text")
+    text.body = nil
+    let missing = Article("missing-again")
+    let c = manager.playbackArticles[2]
+    b.body = "${base}/missing.mp4"
+    missing.body = "${base}/missing-again.mp4"
+    c.body = "${base}/valid.mp4"
+    manager.playbackArticles.insert(contentsOf: [text, missing], at: 2)
+    player.playImmediately(atRate: 0.25)
+    await waitUntil { manager.pipLookahead?.preparedAsset != nil }
+    precondition(player.currentItem === first && player.rate > 0)
+    precondition(!b.read && !missing.read && !text.read && !c.read)
+    precondition(manager.playbackRequestID == 1 && manager.currentArticleID == "A")
+    await waitUntil { manager.currentArticleID == "C" && manager.recovery.hasProgress }
+    precondition(manager.playbackRequestID == 2 && manager.playbackItemSource == .skipNotFound)
+    precondition(b.read && missing.read && !text.read && c.read)
+    precondition(!manager.autoplaySession.contains(b) && !manager.autoplaySession.contains(missing))
+    precondition(manager.coordinator?.currentArticle == nil)
+    exit(0)
+    `);
+    assert.equal((stdout.match(/result=notFound/g) ?? []).length, 2, stdout);
+    assert.doesNotMatch(stdout, /articleID=(B|missing-again) .*event=item-installed/);
+    for (const route of ['/missing.mp4', '/missing-again.mp4', '/valid.mp4']) assert.ok(requests.includes(route));
+});
+
+test('a 503 or no response keeps the article unread and retries its original URL', async () => {
+    for (const [route, verdict] of [['unavailable', 'inconclusive'], ['stalled', 'timedOut']]) {
+        const { stdout, requests } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    let b = manager.playbackArticles[1]
+    b.body = "${base}/${route}.mp4"
+    player.playImmediately(atRate: 0.1)
+    await waitUntil { manager.pipLookahead?.needsRetry == true }
+    precondition(player.currentItem === first && !b.read)
+    _ = try await URLSession.shared.data(from: URL(string: "${base}/restore")!)
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil { manager.currentArticleID == "B" && manager.recovery.hasProgress }
+    precondition(manager.playbackRequestID == 2 && manager.playbackItemSource == .autoNext)
+    precondition(manager.playbackURL?.absoluteString == "${base}/${route}.mp4" && b.read)
+    exit(0)
+    `);
+        assert.match(stdout, new RegExp(`result=${verdict} candidate_articleID=B`));
+        assert.doesNotMatch(stdout, /result=notFound/);
+        assert.ok(requests.lastIndexOf(`/${route}.mp4`) > requests.indexOf('/restore'));
+    }
+});
+
+test('a slow next video gets more time when its preparation becomes a handoff', async () => {
+    const { stdout } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    let b = manager.playbackArticles[1]
+    b.body = "${base}/slow.mp4"
+    player.playImmediately(atRate: 0.1)
+    await waitUntil { manager.pipPreparingAsset != nil }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil { manager.pipLookahead?.source == .autoNext }
+    try await Task.sleep(for: .milliseconds(3200))
+    precondition(player.currentItem === first && manager.pipPreparingAsset != nil && !b.read)
+    await waitUntil { manager.currentArticleID == "B" && manager.recovery.hasProgress }
+    precondition(manager.playbackRequestID == 2 && b.read)
+    exit(0)
+    `);
+    assert.match(stdout, /result=ready candidate_articleID=B/);
+    assert.doesNotMatch(stdout, /result=timedOut/);
+});
+
+test('an error log alone does not skip playback and recovery advance still checks candidates', async () => {
+    const { stdout } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    let a = manager.playbackArticles[0]
+    a.read = false
+    let b = manager.playbackArticles[1]
+    let c = manager.playbackArticles[2]
+    b.body = "${base}/missing.mp4"
+    c.body = "${base}/valid.mp4"
+    await waitUntil { first.status == .readyToPlay }
+    let segmentError = NSError(domain: "CoreMediaErrorDomain", code: -12938)
+    manager.handlePlaybackFailure(first, reason: "error-log", error: segmentError)
+    precondition(player.currentItem === first && !a.read && !manager.attemptResolved)
+    precondition(manager.recovery.retryDelay() == 1 && manager.recovery.retryDelay() == 3)
+    manager.handlePlaybackFailure(first, reason: "no-progress-timeout")
+    precondition(player.currentItem === first && !a.read && !b.read)
+    precondition(manager.pipLookahead?.source == .recoveryAdvance)
+    await waitUntil { manager.currentArticleID == "C" && manager.recovery.hasProgress }
+    precondition(manager.playbackRequestID == 2 && !a.read && b.read && c.read)
+    exit(0)
+    `);
+    assert.match(stdout, /result=notFound candidate_articleID=B/);
+    assert.doesNotMatch(stdout, /articleID=A .*action=skip-not-found|articleID=B .*event=item-installed/);
+});
+
+test('exhausted transient preparation does not consume the next article or tear down playback', async () => {
+    const { stdout } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    let b = manager.playbackArticles[1]
+    b.body = "${base}/unavailable.mp4"
+    player.playImmediately(atRate: 0.1)
+    await waitUntil { manager.pipLookahead?.needsRetry == true }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil(seconds: 8) { manager.recovery.isSuspended }
+    precondition(manager.pipLookahead?.retries == 2)
+    precondition(player.currentItem === first && manager.playbackRequestID == 1)
+    precondition(!manager.finished && !b.read && !manager.autoplaySession.contains(b))
+    exit(0)
+    `);
+    assert.equal((stdout.match(/result=inconclusive candidate_articleID=B/g) ?? []).length, 3, stdout);
+    assert.match(stdout, /reason=candidate-retries-exhausted/);
+    assert.doesNotMatch(stdout, /articleID=B .*event=item-installed/);
+});
+
+test('a pending candidate cannot replace playback after pause, PiP stop, disabled continuation or a new item', async () => {
+    for (const cancel of [
+        `player.pause()
+         NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player,
+             userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue])`,
+        'manager.isPiPStopping = true',
+        'AppDefaults.shared.pipAutoPlayNextVideo = false',
+        `manager.installPlaybackItem(AVPlayerItem(url: URL(fileURLWithPath: "${videoPath}")))`
+    ]) {
+        const { stdout } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    let b = manager.playbackArticles[1]
+    b.body = "${base}/slow.mp4"
+    player.playImmediately(atRate: 0.1)
+    await waitUntil { manager.pipPreparingAsset != nil }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil { manager.pipLookahead?.source != nil }
+    ${cancel}
+    let retained = player.currentItem
+    let requestID = manager.playbackRequestID
+    try await Task.sleep(for: .milliseconds(4500))
+    precondition(player.currentItem === retained && manager.playbackRequestID == requestID && !b.read)
+    exit(0)
+    `);
+        assert.doesNotMatch(stdout, /articleID=B .*event=item-installed/, cancel);
+    }
+});
+
 test('production AVPlayer observers continue three background videos without article navigation', () => {
     assert.match(run(''), /three background videos finished exactly once/);
 });
@@ -212,8 +462,9 @@ test('a not-found handoff records the parent request, ready play command and act
     let unavailable = manager.player!.currentItem!
     let error = NSError(domain: "CoreMediaErrorDomain", code: -12938)
     manager.handlePlaybackFailure(unavailable, reason: "failed-to-end", error: error)
-    precondition(manager.currentArticleID == "B" && manager.playbackRequested)
     manager.handlePlaybackFailure(unavailable, reason: "late-failure", error: error)
+    await waitUntil { manager.currentArticleID == "B" }
+    precondition(manager.playbackRequested)
     precondition(manager.playbackRequestID == 2)
     `);
     const [skip, installed, play, progress] = [
@@ -309,6 +560,124 @@ test('a ready but paused PiP handoff warns once without changing playback', () =
     assert.match(warnings[0], /\[warning\].*request=2 .*event=pip-startup-paused-without-progress item_status=1 time_control=0 .*requested=true .*progress=false/);
 });
 
+test('Play then Pause in the same batch stops a still-loading replacement', () => {
+    const output = run(`
+    let player = manager.player!
+    let replacement = AVPlayerItem(url: URL(fileURLWithPath: "${videoPath}"))
+    manager.installPlaybackItem(replacement, source: .skipNotFound)
+    manager.requestPlayback(for: replacement, waitForPiPReadiness: true)
+    precondition(manager.pipReplacementStart == .deferred && replacement.status == .unknown)
+    let info = [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue]
+    player.play()
+    precondition(player.rate > 0)
+    NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player, userInfo: info)
+    player.pause()
+    NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player, userInfo: info)
+    await waitUntil { replacement.status == .readyToPlay }
+    try await Task.sleep(for: .milliseconds(250))
+    precondition(!manager.playbackRequested && player.rate == 0 && replacement.currentTime().seconds == 0)
+    exit(0)
+    `);
+    assert.doesNotMatch(output, /request=2 .*event=play-command/);
+});
+
+test('recovery seek cannot play after pause or an incomplete seek', () => {
+    for (const pause of [true, false]) {
+        const output = run(`
+    let player = manager.player!
+    let item = ControlledSeekItem(url: URL(fileURLWithPath: "${videoPath}"))
+    player.pause()
+    manager.installPlaybackItem(item, restoring: 0.2, source: .retry)
+    manager.requestPlayback(for: item)
+    await waitUntil { item.seekCompletion != nil && manager.seekingForRecovery }
+    item.seekCompletion?(${pause})
+    if ${pause} {
+        NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player,
+            userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue])
+    }
+    try await Task.sleep(for: .milliseconds(100))
+    precondition(player.rate == 0 && !manager.seekingForRecovery)
+    exit(0)
+    `);
+        assert.match(output, /event=seek-play-blocked/);
+        assert.doesNotMatch(output, /trigger=seek-completed/);
+    }
+});
+
+test('an interrupted retry resumes once at the same URL without spending another retry', async () => {
+    const { stdout } = await runWithCandidates(base => `
+    let player = manager.player!
+    manager.playInitialVideo(URL(string: "${base}/unavailable.mp4")!)
+    let failedItem = player.currentItem!
+    await waitUntil { manager.retryTask != nil }
+    let requestID = manager.playbackRequestID
+    precondition(manager.recovery.retries == 1 && manager.pendingRetryDelay == 1)
+    manager.handleAudioInterruption(began: true, shouldResume: false)
+    precondition(manager.retryTask == nil && manager.pendingRetryDelay == 1)
+    _ = try await URLSession.shared.data(from: URL(string: "${base}/restore")!)
+    try await Task.sleep(for: .milliseconds(1200))
+    precondition(player.currentItem === failedItem)
+    manager.handleAudioInterruption(began: false, shouldResume: true)
+    precondition(manager.retryTask != nil && manager.recovery.retries == 1)
+    await waitUntil { manager.playbackItemSource == .retry && manager.recovery.hasProgress }
+    precondition(manager.playbackRequestID == requestID + 1 && manager.currentArticleID == "A")
+    precondition(manager.pendingRetryDelay == nil && manager.recovery.retries == 1)
+    exit(0)
+    `);
+    assert.equal((stdout.match(/origin=retry .*event=item-installed/g) ?? []).length, 1, stdout);
+});
+
+test('a recovery seek that finishes during an interruption plays only when resumption is allowed', () => {
+    for (const shouldResume of [true, false]) {
+        const output = run(`
+    let player = manager.player!
+    let item = ControlledSeekItem(url: URL(fileURLWithPath: "${videoPath}"))
+    player.pause()
+    manager.installPlaybackItem(item, restoring: 0.2, source: .retry)
+    manager.requestPlayback(for: item)
+    await waitUntil { item.seekCompletion != nil && manager.seekingForRecovery }
+    manager.handleAudioInterruption(began: true, shouldResume: false)
+    item.seekCompletion?(true)
+    await waitUntil { !manager.seekingForRecovery }
+    precondition(manager.playAfterRecoverySeek && player.rate == 0)
+    manager.handleAudioInterruption(began: false, shouldResume: ${shouldResume})
+    if ${shouldResume} {
+        await waitUntil { player.currentItem === item && manager.recovery.hasProgress }
+        precondition(!manager.playAfterRecoverySeek)
+    } else {
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(!manager.playbackRequested && player.rate == 0)
+    }
+    exit(0)
+    `);
+        assert.equal((output.match(/trigger=seek-completed/g) ?? []).length, shouldResume ? 1 : 0, output);
+    }
+});
+
+test('explicit Play after a nonresuming interruption consumes the saved position once', () => {
+    const output = run(`
+    let player = manager.player!
+    let item = ControlledSeekItem(url: URL(fileURLWithPath: "${videoPath}"))
+    player.pause()
+    manager.installPlaybackItem(item, restoring: 0.2, source: .retry)
+    manager.requestPlayback(for: item)
+    manager.handleAudioInterruption(began: true, shouldResume: false)
+    await waitUntil { item.status == .readyToPlay }
+    manager.handleAudioInterruption(began: false, shouldResume: false)
+    precondition(player.rate == 0 && item.seekPositions.isEmpty && manager.pendingSeekPosition == 0.2)
+    player.play()
+    await waitUntil { item.seekCompletion != nil }
+    precondition(item.seekPositions == [0.2] && manager.pendingSeekPosition == nil)
+    item.seekCompletion?(true)
+    await waitUntil { !manager.seekingForRecovery }
+    manager.handleAudioInterruption(began: true, shouldResume: false)
+    manager.handleAudioInterruption(began: false, shouldResume: true)
+    precondition(player.currentItem === item && item.seekPositions == [0.2])
+    exit(0)
+    `);
+    assert.equal((output.match(/trigger=seek-completed/g) ?? []).length, 1, output);
+});
+
 test('explicit playback after an interruption clears stale state and preserves background continuation', () => {
     assert.match(run(`
     try? await Task.sleep(for: .milliseconds(200))
@@ -329,6 +698,7 @@ test('actual playback progress clears an unpaired interruption without an explic
 test('a consumed end notification resumes exactly once when the interruption ends', () => {
     assert.match(run(`${deferredEnd}
     manager.handleAudioInterruption(began: false, shouldResume: true)
+    await waitUntil { manager.playbackRequestID == 2 }
     precondition(!manager.pendingVideoEnd && manager.currentArticleID == "B" && manager.playbackRequestID == 2)
     manager.handleAudioInterruption(began: false, shouldResume: true)
     precondition(manager.playbackRequestID == 2)
@@ -342,6 +712,72 @@ test('interruption end without shouldResume waits for explicit Play before advan
     precondition(manager.pendingVideoEnd && manager.playbackRequestID == 1)
     manager.player?.play()
     `), /three background videos finished exactly once/);
+});
+
+test('an end notification delivered after an interruption cannot override no-resume', () => {
+    assert.match(run(`
+    let first = manager.player!.currentItem!
+    await waitUntil { first.currentTime().seconds > 0.05 }
+    manager.handleAudioInterruption(began: true, shouldResume: false)
+    manager.player?.pause()
+    manager.handleAudioInterruption(began: false, shouldResume: false)
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil { manager.pendingVideoEnd }
+    precondition(!manager.playbackRequested && manager.playbackRequestID == 1)
+    manager.player?.play()
+    `), /three background videos finished exactly once/);
+});
+
+test('interruption recovery does not depend on the end callback already running', () => {
+    assert.match(run(`
+    let first = manager.player!.currentItem!
+    await waitUntil { first.currentTime().seconds > 0.05 }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    manager.handleAudioInterruption(began: true, shouldResume: false)
+    manager.handleAudioInterruption(began: false, shouldResume: true)
+    precondition(!manager.attemptResolved && !manager.recovery.isSuspended)
+    `), /three background videos finished exactly once/);
+});
+
+test('the last Pause supersedes Play while an end handoff is pending', () => {
+    assert.match(run(`
+    let player = manager.player!
+    let first = player.currentItem!
+    await waitUntil { manager.pipLookahead?.preparedAsset != nil }
+    player.pause()
+    await waitUntil { !manager.playbackRequested }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil { manager.pendingVideoEnd }
+    let info = [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue]
+    player.play()
+    precondition(player.rate > 0)
+    NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player, userInfo: info)
+    player.pause()
+    NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player, userInfo: info)
+    try await Task.sleep(for: .milliseconds(150))
+    precondition(player.currentItem === first && manager.pendingVideoEnd && !manager.playbackRequested)
+    player.play()
+    `), /three background videos finished exactly once/);
+});
+
+test('rewinding while the next video is preparing cancels the consumed end handoff', async () => {
+    const { stdout } = await runWithCandidates(base => `
+    let player = manager.player!
+    let first = player.currentItem!
+    manager.playbackArticles[1].body = "${base}/slow.mp4"
+    player.playImmediately(atRate: 0.25)
+    await waitUntil { manager.pipPreparingAsset != nil && first.currentTime().seconds > 0.2 }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+    await waitUntil { manager.attemptResolved && manager.pipLookahead?.source == .autoNext }
+    await player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+    await waitUntil { !manager.attemptResolved }
+    precondition(player.currentItem === first && manager.pipLookahead?.source == nil)
+    precondition(manager.playbackRequestID == 1 && !manager.playbackArticles[1].read)
+    await waitUntil(seconds: 7) { manager.currentArticleID == "B" && manager.recovery.hasProgress }
+    precondition(manager.playbackRequestID == 2)
+    exit(0)
+    `);
+    assert.equal((stdout.match(/request=1 .*action=playNextVideo/g) ?? []).length, 2, stdout);
 });
 
 test('a user pause while continuation is deferred prevents automatic resumption', () => {

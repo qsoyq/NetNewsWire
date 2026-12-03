@@ -136,31 +136,21 @@ import XCTest
 		let underlying = NSError(domain: NSOSStatusErrorDomain, code: -12938)
 		let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist,
 			userInfo: [NSUnderlyingErrorKey: underlying])
-		#expect(VideoPlayerManager.isNotFound(error: error, logErrors: []))
-	}
-
-	@Test func notFoundCanBeReportedOnlyInTheErrorLog() {
-		#expect(VideoPlayerManager.isNotFound(error: nil, logErrors: [("HTTP", 404)]))
-		#expect(VideoPlayerManager.isNotFound(error: nil, logErrors: [("HTTP", 404), ("HTTP", 500)]))
+		#expect(VideoPlayerManager.isNotFound(error: error))
 	}
 
 	@Test(arguments: ["CoreMediaErrorDomain", NSOSStatusErrorDomain])
 	func mediaResourceNotFoundIsRecognized(domain: String) {
-		#expect(VideoPlayerManager.isNotFound(error: NSError(domain: domain, code: -12938), logErrors: []))
+		#expect(VideoPlayerManager.isNotFound(error: NSError(domain: domain, code: -12938)))
 	}
 
 	@Test(arguments: [403, 500, -1001, -1009, -1100, 404, -12938])
 	func arbitraryErrorCodesAreNotEnoughToMarkRead(code: Int) {
-		#expect(!VideoPlayerManager.isNotFound(error: NSError(domain: NSURLErrorDomain, code: code), logErrors: []))
-	}
-
-	@Test(arguments: [403, 500, -1001, -1009])
-	func otherStreamErrorsDoNotMarkRead(code: Int) {
-		#expect(!VideoPlayerManager.isNotFound(error: nil, logErrors: [("HTTP", code)]))
+		#expect(!VideoPlayerManager.isNotFound(error: NSError(domain: NSURLErrorDomain, code: code)))
 	}
 
 	@Test func absentErrorEvidenceDoesNotMarkRead() {
-		#expect(!VideoPlayerManager.isNotFound(error: nil, logErrors: []))
+		#expect(!VideoPlayerManager.isNotFound(error: nil))
 	}
 
 	@Test(arguments: [false, true])
@@ -565,27 +555,31 @@ import XCTest
 		XCTAssertNil(root.presentedViewController)
 	}
 
-	func testPiPContinuationStartsPlayableReplacementAfterRateReset() async throws {
+	func testPiPContinuationChecksPlayableReplacementAfterActiveItemFails() async throws {
 		try await checkPiPRecovery(.replaceUnavailable)
+	}
+
+	func testPiPPreparesNextVideoWithoutInstallingUnavailableItem() async throws {
+		try await checkPiPRecovery(.prepareBeforeEnd)
 	}
 
 	func testPiPRecoveryContinuesPastConsecutiveUnavailableVideosAndTextArticles() async throws {
 		try await checkPiPRecovery(.interleavedText)
 	}
 
-	func testDisablingPiPContinuationWhileReplacementLoadsDoesNotRestartPlayback() async throws {
+	func testDisablingPiPContinuationWhileReplacementPreparesDoesNotRestartPlayback() async throws {
 		try await checkPiPRecovery(.disableContinuation)
 	}
 
-	func testExplicitPlayThenPauseWhilePiPReplacementLoadsDoesNotRestartPlayback() async throws {
-		try await checkPiPRecovery(.pauseAfterExplicitPlay)
+	func testExplicitPauseWhilePiPReplacementPreparesDoesNotRestartPlayback() async throws {
+		try await checkPiPRecovery(.pause)
 	}
 
 	func testPausePreventsTheQueueFromSkippingAnotherUnavailableReplacement() async throws {
 		try await checkPiPRecovery(.pauseBeforeUnavailableReplacement)
 	}
 
-	func testPiPRestorationStartsTheStillLoadingReplacementInFullScreen() async throws {
+	func testPiPRestorationKeepsCurrentItemWhileReplacementPrepares() async throws {
 		try await checkPiPRecovery(.restorePlayer)
 	}
 
@@ -602,7 +596,7 @@ import XCTest
 	}
 
 	private enum PiPRecoveryScenario: Equatable {
-		case replaceUnavailable, interleavedText, disableContinuation, pauseAfterExplicitPlay, noRemainingVideo
+		case prepareBeforeEnd, replaceUnavailable, interleavedText, disableContinuation, pause, noRemainingVideo
 		case pauseBeforeUnavailableReplacement, restorePlayer
 		case audioInterruption(shouldResume: Bool)
 	}
@@ -646,7 +640,7 @@ import XCTest
 
 		let urls: [URL?]
 		switch scenario {
-		case .replaceUnavailable, .disableContinuation, .pauseAfterExplicitPlay, .audioInterruption, .restorePlayer:
+		case .prepareBeforeEnd, .replaceUnavailable, .disableContinuation, .pause, .audioInterruption, .restorePlayer:
 			urls = [server.playableURL, server.notFoundURL, server.playableURL]
 		case .pauseBeforeUnavailableReplacement:
 			urls = [server.playableURL, server.notFoundURL, server.playableURL, server.notFoundURL]
@@ -677,22 +671,42 @@ import XCTest
 		window.rootViewController?.view.addSubview(presenter.view)
 		defer { presenter.view.removeFromSuperview() }
 
-		manager.play(url: fixture, article: articles[0], from: presenter)
+		let preparing = scenario == .prepareBeforeEnd
+		// The remaining cases exercise failure after a video has already been installed.
+		manager.play(url: preparing ? fixture : server.notFoundURL, article: articles[preparing ? 0 : 1], from: presenter)
 		let playerController = try XCTUnwrap(presenter.presentedViewController as? AVPlayerViewController)
 		let player = try XCTUnwrap(playerController.player)
 		let firstItem = try XCTUnwrap(player.currentItem)
-		try await waitUntil { !playerController.isBeingPresented && firstItem.status == .readyToPlay }
+		try await waitUntil { !playerController.isBeingPresented }
 		player.isMuted = true
+		if preparing {
+			try await waitUntil { firstItem.status == .readyToPlay }
+			player.playImmediately(atRate: 0.2)
+		}
 		manager.playerViewControllerWillStartPictureInPicture(playerController)
 		await withCheckedContinuation { continuation in
 			presenter.dismiss(animated: false) { continuation.resume() }
 		}
 
-		NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: firstItem)
-		try await waitUntil { player.currentItem !== firstItem && server.notFoundResponse.hasReceivedRequest }
-		let failedItem = try XCTUnwrap(player.currentItem)
-		// Simulate AVKit resetting rate to 0 with SetRateCalled while the unavailable item is still loading (.unknown).
-		player.pause()
+		try await waitUntil { server.notFoundResponse.hasReceivedRequest }
+		if preparing {
+			XCTAssertTrue(player.currentItem === firstItem)
+			XCTAssertFalse(articles[1].status.read)
+			server.notFoundResponse.release()
+			try await waitUntil { server.playableResponse.hasReceivedRequest }
+			XCTAssertTrue(player.currentItem === firstItem)
+			XCTAssertFalse(manager.hasPlayback(in: articles[1]))
+			server.playableResponse.release()
+			try await waitUntil("Prepared video did not start after the first video ended") {
+				guard let item = player.currentItem, item !== firstItem else {
+					return false
+				}
+				return item.currentTime().seconds > 0 && manager.hasPlayback(in: articles[2])
+			}
+			XCTAssertTrue(articles[1].status.read)
+			XCTAssertFalse(manager.hasPlayback(in: articles[1]))
+			return
+		}
 		server.notFoundResponse.release()
 
 		if scenario == .noRemainingVideo {
@@ -703,32 +717,13 @@ import XCTest
 		try await waitUntil("Did not request the playable replacement after skipping unavailable videos") {
 			server.playableResponse.hasReceivedRequest
 		}
-		let replacement = try XCTUnwrap(player.currentItem)
 		let replacementArticle = articles[scenario == .pauseBeforeUnavailableReplacement ? 2 : articles.count - 1]
-		XCTAssertFalse(replacement === failedItem)
-		XCTAssertTrue(manager.hasPlayback(in: replacementArticle))
-		XCTAssertEqual(replacement.status, .unknown)
-		if scenario == .pauseAfterExplicitPlay || scenario == .pauseBeforeUnavailableReplacement {
-			XCTAssertEqual(player.rate, 0, "No automatic play should be issued before readiness")
-			player.play()
-			try await waitUntil { player.rate > 0 }
-			// Let the rate notification reach the playback manager while the HTTP response is gated.
-			try await Task.sleep(for: .milliseconds(50))
-		}
-		// The observed regression resets the replacement's rate too, before it becomes ready.
-		player.pause()
-		XCTAssertEqual(player.rate, 0)
-		if scenario == .pauseBeforeUnavailableReplacement {
-			// Deliver the Pause while the response is still held. A subsequent error is not permission to advance.
-			try await Task.sleep(for: .milliseconds(50))
-			server.playableResponse.release()
-			try await waitUntil { replacement.status == .failed }
-			try await Task.sleep(for: .milliseconds(600))
-			XCTAssertTrue(player.currentItem === replacement)
-			XCTAssertTrue(articles[1].status.read)
-			XCTAssertFalse(replacementArticle.status.read)
-			XCTAssertFalse(articles[3].status.read)
-			return
+		XCTAssertTrue(player.currentItem === firstItem)
+		XCTAssertFalse(manager.hasPlayback(in: replacementArticle))
+		if scenario == .pause || scenario == .pauseBeforeUnavailableReplacement {
+			try await waitUntil { player.rate == 0 }
+			NotificationCenter.default.post(name: AVPlayer.rateDidChangeNotification, object: player,
+				userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue])
 		}
 		if scenario == .disableContinuation {
 			AppDefaults.shared.pipAutoPlayNextVideo = false
@@ -738,6 +733,7 @@ import XCTest
 				manager.playerViewController(playerController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { success in
 					continuation.resume(returning: success)
 				})
+				manager.playerViewControllerWillStopPictureInPicture(playerController)
 				manager.playerViewControllerDidStopPictureInPicture(playerController)
 			}
 			XCTAssertTrue(restored)
@@ -753,20 +749,25 @@ import XCTest
 			audioInterruptionActive = true
 		}
 		server.playableResponse.release()
-		try await waitUntil("The replacement MP4 did not become ready") { replacement.status == .readyToPlay }
 		if case .audioInterruption(let shouldResume) = scenario {
-			XCTAssertEqual(player.timeControlStatus, .paused)
-			XCTAssertEqual(replacement.currentTime().seconds, 0)
+			XCTAssertTrue(player.currentItem === firstItem)
 			postAudioInterruption(.ended, options: shouldResume ? .shouldResume : [])
 			audioInterruptionActive = false
 		}
-		if scenario == .disableContinuation || scenario == .pauseAfterExplicitPlay || scenario == .audioInterruption(shouldResume: false) {
+		if scenario == .disableContinuation || scenario == .pause || scenario == .pauseBeforeUnavailableReplacement
+			|| scenario == .restorePlayer || scenario == .audioInterruption(shouldResume: false) {
 			try await Task.sleep(for: .milliseconds(500))
-			XCTAssertEqual(player.timeControlStatus, .paused)
-			XCTAssertEqual(replacement.currentTime().seconds, 0)
+			XCTAssertTrue(player.currentItem === firstItem)
+			XCTAssertFalse(manager.hasPlayback(in: replacementArticle))
+			XCTAssertTrue(articles[1].status.read)
+			XCTAssertTrue(articles.dropFirst(2).allSatisfy { !$0.status.read })
+			return
 		} else {
 			try await waitUntil("The replacement became ready but did not begin playing") {
-				player.currentItem === replacement && replacement.currentTime().seconds > 0
+				guard let item = player.currentItem, item !== firstItem else {
+					return false
+				}
+				return item.currentTime().seconds > 0 && manager.hasPlayback(in: replacementArticle)
 			}
 		}
 		for (article, url) in zip(articles.dropFirst(), urls.dropFirst()) {
