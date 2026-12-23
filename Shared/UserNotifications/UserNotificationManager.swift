@@ -72,6 +72,7 @@ import os
 	}
 
 	@objc func statusesDidChange(_ note: Notification) {
+		guard Account.notificationMark != .group else { return }
 		guard let account = note.object as? Account else { return }
 		if let statuses = note.userInfo?[Account.UserInfoKey.statuses] as? Set<ArticleStatus>, !statuses.isEmpty {
 			removeNotifications(articleIDs: Set(statuses.filter { $0.read }.map(\.articleID)), accountID: account.accountID)
@@ -86,11 +87,7 @@ import os
 			removeNotifications(articleIDs: articleIDs, accountID: account.accountID)
 		} else if let articleIDs = note.userInfo?[Account.UserInfoKey.articleIDs] as? Set<String>, note.userInfo?[Account.UserInfoKey.statusKey] == nil {
 			Task { @MainActor in
-				var readIDs = Set<String>()
-				for batch in Array(articleIDs).chunked(into: 900) {
-					let articles = await account.fetchArticlesAsync(.articleIDs(Set(batch)))
-					readIDs.formUnion(articles.filter { $0.status.read }.map(\.articleID))
-				}
+				let readIDs = await account.existingReadArticleIDs(in: articleIDs)
 				self.removeNotifications(articleIDs: readIDs, accountID: account.accountID)
 			}
 		}

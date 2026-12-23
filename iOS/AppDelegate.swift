@@ -44,21 +44,18 @@ import Images
 		}
 	}
 
-	private var waitBackgroundUpdateTask = UIBackgroundTaskIdentifier.invalid
-	private var syncBackgroundUpdateTask = UIBackgroundTaskIdentifier.invalid
-	private var articleStatusSyncCount = 0
-	private var isPrepareBackgroundStatusSyncActive = false
-	var isWaitingForSyncTasks = false
-
-	var isSyncArticleStatusRunning: Bool {
-		articleStatusSyncCount > 0
-	}
+	private let statusWork = BackgroundStatusWork()
+	private var isSyncArticleStatusRunning: Bool { statusWork.count > 0 }
+	private var isWaitingForSyncTasks: Bool { statusWork.isWaiting }
+	private let diagnostics = NotificationDiagnostics.shared
 
 	override init() {
 		super.init()
 		appDelegate = self
 
+		diagnostics.start()
 		AccountManager.shared.start()
+		NotificationCenter.default.addObserver(self, selector: #selector(readerStatusProgress(_:)), name: .readerStatusProgress, object: nil)
 
 		NotificationCenter.default.addObserver(self, selector: #selector(unreadCountDidChange(_:)), name: .UnreadCountDidChange, object: nil)
 		NotificationCenter.default.addObserver(self, selector: #selector(accountRefreshDidFinish(_:)), name: .AccountRefreshDidFinish, object: nil)
@@ -84,6 +81,7 @@ import Images
 		}
 
 		AppDefaults.registerDefaults()
+		NotificationMetrics.start()
 
 		let isFirstRun = AppDefaults.shared.isFirstRun
 		if isFirstRun {
@@ -142,6 +140,7 @@ import Images
     }
 
 	func applicationWillTerminate(_ application: UIApplication) {
+		diagnostics.event("termination requested")
 		shuttingDown = true
 	}
 
@@ -150,6 +149,7 @@ import Images
 	}
 
 	func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+		diagnostics.event("memory warning")
 		AppNotification.postLowMemory()
 	}
 
@@ -220,8 +220,12 @@ import Images
 
 		ArticleStatusSyncTimer.shared.invalidate()
 		scheduleBackgroundFeedRefresh()
-		syncArticleStatus()
-		encodeWidgetDataIfPossible()
+		if !isSyncArticleStatusRunning {
+			statusWork.start(id: UUID(), expire: {}, finished: statusWorkFinished) {
+				guard self.canRunBackgroundWork else { return }
+				await AccountManager.shared.syncArticleStatusAll()
+			}
+		}
 		waitForSyncTasksToFinish()
 	}
 
@@ -261,27 +265,16 @@ import Images
 
 		Task { @MainActor in
 			let response = wrappedResponse.value
-			let userInfo = response.notification.request.content.userInfo
-			var completesImmediately = true
-
+			let completion = NotificationCompletion { wrappedCompletionHandler.value() }
 			switch response.actionIdentifier {
-			case UserNotificationManager.ActionIdentifier.markAsRead:
-				completesImmediately = false
-				handleMarkAsRead(userInfo: userInfo) { wrappedCompletionHandler.value() }
-			case UserNotificationManager.ActionIdentifier.markAsStarred:
-				completesImmediately = false
-				handleMarkAsStarred(userInfo: userInfo) { wrappedCompletionHandler.value() }
 			case UserNotificationManager.ActionIdentifier.markGroupAsRead:
-				completesImmediately = false
-				NotificationActionLog.log(.info, operation: "Mark group as read", message: "Received group action")
-				handleMarkAsReadForNotificationGroup(response: response) {
-					wrappedCompletionHandler.value()
-				}
-			case UNNotificationDismissActionIdentifier:
-				// Only mark the article represented by this notification. The feed's
-				// threadIdentifier is for grouping and must not be used for status changes.
-				completesImmediately = false
-				handleMarkAsRead(userInfo: userInfo) { wrappedCompletionHandler.value() }
+				handleNotificationStatus(selected: UserNotificationManager.snapshot(response.notification),
+					key: .read, group: true, completion: completion)
+			case UserNotificationManager.ActionIdentifier.markAsRead, UNNotificationDismissActionIdentifier,
+				 UserNotificationManager.ActionIdentifier.markAsStarred:
+				let starred = response.actionIdentifier == UserNotificationManager.ActionIdentifier.markAsStarred
+				handleNotificationStatus(selected: UserNotificationManager.snapshot(response.notification),
+					key: starred ? .starred : .read, group: false, completion: completion)
 			default:
 				if let sceneDelegate = response.targetScene?.delegate as? SceneDelegate {
 					sceneDelegate.handle(response)
@@ -289,9 +282,7 @@ import Images
 						sceneDelegate.coordinator.dismissIfLaunchingFromExternalAction()
 					})
 				}
-			}
-			if completesImmediately {
-				wrappedCompletionHandler.value()
+				completion.finish()
 			}
 		}
     }
@@ -330,116 +321,29 @@ private extension AppDelegate {
 
 private extension AppDelegate {
 
+	var canRunBackgroundWork: Bool {
+		UIApplication.shared.applicationState != .background || statusWork.hasBackgroundTime
+	}
+
 	func waitForSyncTasksToFinish() {
-		guard UIApplication.shared.applicationState == .background else {
-			NotificationActionLog.log(.debug, operation: "Lifecycle", message: "waitForSyncTasks skipped; app is not in background")
-			return
-		}
-		guard !isWaitingForSyncTasks else {
-			NotificationActionLog.log(.debug, operation: "Lifecycle", message: "waitForSyncTasks skipped; already waiting")
-			return
-		}
-
-		NotificationActionLog.log(.info, operation: "Lifecycle", message: "Waiting for sync tasks; refreshInProgress=\(AccountManager.shared.refreshInProgress); isSyncArticleStatusRunning=\(isSyncArticleStatusRunning); widgetRunning=\(WidgetDataEncoder.shared?.isRunning ?? false)")
-		isWaitingForSyncTasks = true
-
-		self.waitBackgroundUpdateTask = UIApplication.shared.beginBackgroundTask { [weak self] in
-			guard let self = self else { return }
-			Task { @MainActor in
-				self.completeProcessing(true)
-				Self.logger.info("Accounts wait for progress terminated for running too long.")
-			}
-		}
-
-		DispatchQueue.main.async { [weak self] in
-			self?.waitToComplete { [weak self] suspend in
-				self?.completeProcessing(suspend)
-			}
-		}
+		guard UIApplication.shared.applicationState == .background else { return }
+		statusWork.wait(whileBusy: { [weak self] in
+			guard let self, UIApplication.shared.applicationState == .background else { return false }
+			return self.isSyncArticleStatusRunning || AccountManager.shared.refreshInProgress || WidgetDataEncoder.shared?.isRunning == true
+		}, completed: { [weak self] in
+			self?.suspendApplication()
+		}, expired: { [weak self] in
+			self?.diagnostics.event("background expired")
+			Self.logger.info("Article status background time expired.")
+		})
 	}
 
-	func waitToComplete(completion: @escaping (Bool) -> Void) {
-		guard UIApplication.shared.applicationState == .background else {
-			Self.logger.info("App came back to foreground, no longer waiting.")
-			completion(false)
-			return
-		}
-
-		if AccountManager.shared.refreshInProgress || isSyncArticleStatusRunning || WidgetDataEncoder.shared?.isRunning ?? false {
-			Self.logger.info("Waiting for sync to finish…")
-			DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-				self?.waitToComplete(completion: completion)
-			}
-		} else {
-			Self.logger.info("Refresh progress complete.")
-			completion(true)
-		}
-	}
-
-	func completeProcessing(_ suspend: Bool) {
-		NotificationActionLog.log(.info, operation: "Lifecycle", message: "completeProcessing suspend=\(suspend); refreshInProgress=\(AccountManager.shared.refreshInProgress); isSuspended=\(AccountManager.shared.isSuspended); isSyncArticleStatusRunning=\(isSyncArticleStatusRunning); statusSyncCount=\(articleStatusSyncCount)")
-		if suspend {
-			suspendApplication()
-		}
-		UIApplication.shared.endBackgroundTask(self.waitBackgroundUpdateTask)
-		self.waitBackgroundUpdateTask = UIBackgroundTaskIdentifier.invalid
-		isWaitingForSyncTasks = false
-	}
-
-	func beginArticleStatusSync(reason: String) {
-		articleStatusSyncCount += 1
-		NotificationActionLog.log(.debug, operation: "Lifecycle", message: "beginArticleStatusSync reason=\(reason); count=\(articleStatusSyncCount)")
-	}
-
-	func endArticleStatusSync(reason: String) {
-		if articleStatusSyncCount > 0 {
-			articleStatusSyncCount -= 1
-		}
-		NotificationActionLog.log(.debug, operation: "Lifecycle", message: "endArticleStatusSync reason=\(reason); count=\(articleStatusSyncCount)")
-	}
-
-	func encodeWidgetDataIfPossible() {
-		guard !AccountManager.shared.isSuspended else {
-			NotificationActionLog.log(.info, operation: "Lifecycle", message: "Skipped widget encode; databases are suspended")
-			return
-		}
+	func statusWorkFinished() {
+		guard !isSyncArticleStatusRunning else { return }
+		diagnostics.event("status work finished")
+		guard UIApplication.shared.applicationState == .background,
+			  canRunBackgroundWork, !AccountManager.shared.isSuspended else { return }
 		WidgetDataEncoder.shared?.encode()
-	}
-
-	func finishPrepareBackgroundStatusSync(reason: String) {
-		guard isPrepareBackgroundStatusSyncActive else {
-			return
-		}
-		isPrepareBackgroundStatusSyncActive = false
-		let task = syncBackgroundUpdateTask
-		syncBackgroundUpdateTask = .invalid
-		endArticleStatusSync(reason: reason)
-		if task != .invalid {
-			UIApplication.shared.endBackgroundTask(task)
-		}
-	}
-
-	func syncArticleStatus() {
-		guard !isSyncArticleStatusRunning else {
-			NotificationActionLog.log(.debug, operation: "Lifecycle", message: "syncArticleStatus skipped; already running count=\(articleStatusSyncCount)")
-			return
-		}
-
-		beginArticleStatusSync(reason: "prepare-background")
-		isPrepareBackgroundStatusSyncActive = true
-
-		self.syncBackgroundUpdateTask = UIApplication.shared.beginBackgroundTask { [weak self] in
-			Task { @MainActor in
-				guard let self = self else { return }
-				self.finishPrepareBackgroundStatusSync(reason: "prepare-background-expired")
-				Self.logger.info("Accounts sync processing terminated for running too long.")
-			}
-		}
-
-		Task { @MainActor in
-			await AccountManager.shared.syncArticleStatusAll()
-			self.finishPrepareBackgroundStatusSync(reason: "prepare-background")
-		}
 	}
 
 	func suspendApplication() {
@@ -452,18 +356,15 @@ private extension AppDelegate {
 			return
 		}
 		guard !isSyncArticleStatusRunning else {
-			NotificationActionLog.log(.info, operation: "Lifecycle", message: "suspendApplication skipped; status sync still running count=\(articleStatusSyncCount)")
+			NotificationActionLog.log(.info, operation: "Lifecycle", message: "suspendApplication skipped; status sync still running count=\(statusWork.count)")
 			return
 		}
 		guard !isPictureInPictureActive else {
 			NotificationActionLog.log(.info, operation: "Lifecycle", message: "suspendApplication skipped; picture in picture is active")
 			return
 		}
-		guard !AccountManager.shared.isSuspended else {
-			return
-		}
-
 		NotificationActionLog.log(.info, operation: "Lifecycle", message: "Suspending application; refreshInProgress=\(AccountManager.shared.refreshInProgress); isSyncArticleStatusRunning=\(isSyncArticleStatusRunning)")
+		diagnostics.event("suspending")
 		AccountManager.shared.suspendNetworkAll()
 		AccountManager.shared.saveAllIfNeeded()
 		ArticleThemeDownloader.shared.cleanUp()
@@ -579,79 +480,83 @@ private extension AppDelegate {
 // MARK: - Handle Notification Actions
 
 private extension AppDelegate {
-	func handleMarkAsRead(userInfo: [AnyHashable: Any], completion: @escaping @Sendable () -> Void) {
-		handleStatusNotification(userInfo: userInfo, statusKey: .read, completion: completion)
+	@objc func readerStatusProgress(_ note: Notification) {
+		guard let account = note.object as? Account, let info = note.userInfo,
+			  let phase = info["phase"] as? String, let page = info["page"] as? Int,
+			  let count = info["count"] as? Int else { return }
+		diagnostics.progress(account: account.accountID, phase: phase, page: page, count: count)
 	}
 
-	func handleMarkAsStarred(userInfo: [AnyHashable: Any], completion: @escaping @Sendable () -> Void) {
-		handleStatusNotification(userInfo: userInfo, statusKey: .starred, completion: completion)
-	}
-
-	func handleMarkAsReadForNotificationGroup(response: UNNotificationResponse, completion: @escaping @Sendable () -> Void) {
-		let selected = UserNotificationManager.snapshot(response.notification)
-		UNUserNotificationCenter.current().getDeliveredNotifications { [self] notifications in
-			let group = NotificationArticleGroup.select(from: notifications.map(UserNotificationManager.snapshot), selected: selected)
-			Task { @MainActor [weak self] in
-				guard let self else {
-					completion()
-					return
-				}
-				NotificationActionLog.log(.info, operation: "Mark group as read", message: "Resolved delivered notification count=\(group.count)")
-				self.markNotificationArticles(Set(group.compactMap(\.article)), statusKey: .read, notifications: group, completion: completion)
-			}
-		}
-	}
-
-	private func markNotificationArticles(_ articleReferences: Set<NotificationArticleReference>, statusKey: ArticleStatus.Key, notifications: [DeliveredArticleNotification] = [], completion: @escaping @Sendable () -> Void) {
-		guard !articleReferences.isEmpty else {
-			completion()
+	func handleNotificationStatus(selected: DeliveredArticleNotification, key: ArticleStatus.Key,
+								  group: Bool, completion: NotificationCompletion) {
+		guard let reference = selected.article else {
+			completion.finish()
 			return
 		}
-		resumeDatabaseProcessingIfNecessary()
-		beginArticleStatusSync(reason: "notification-action")
+		let id = UUID()
+		let action = group ? "group-read" : (key == .read ? "read" : "star")
+		diagnostics.begin(id, account: reference.accountID, action: action)
+		NotificationActionLog.log(.info, operation: "Notification status", message: "Received \(action)")
+		statusWork.start(id: id, expire: { [diagnostics] in
+			completion.finish()
+			// The expiry callback flushes the entire batch with one write.
+			diagnostics.finish(id, outcome: "expired", saveImmediately: false)
+		}, finished: statusWorkFinished) { [self] in
+			defer { completion.finish() }
+			let notifications = group ? await notificationGroup(selected: selected) : [selected]
+			guard !Task.isCancelled else { return }
+			let ids = Set(notifications.compactMap { $0.article?.articleID })
+			guard !ids.isEmpty, let account = AccountManager.shared.existingAccount(accountID: reference.accountID) else {
+				diagnostics.finish(id, outcome: "no matching account or IDs")
+				return
+			}
+			diagnostics.stage(id, "local", "notifications=\(notifications.count) ids=\(ids.count) accountType=\(account.type.rawValue)")
+			resumeDatabaseProcessingIfNecessary()
+			do {
+				// The group snapshot already has the legacy request IDs. Avoid a
+				// second scan from the synchronous StatusesDidChange observer.
+				try await Account.$notificationMark.withValue(group ? .group : .single) {
+					try await account.markArticles(articleIDs: ids, statusKey: key, flag: true)
+				}
+				guard !Task.isCancelled else { return }
+				if group {
+					let readIDs = await account.existingReadArticleIDs(in: ids)
+					guard !Task.isCancelled else { return }
+					let marked = Set(readIDs.map { NotificationArticleReference(accountID: reference.accountID, articleID: $0) })
+					let identifiers = NotificationArticleGroup.identifiersToRemove(from: notifications, marked: marked)
+					if !identifiers.isEmpty {
+						UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+					}
+					diagnostics.stage(id, "read verified", "read=\(readIDs.count) removed=\(identifiers.count)")
+				}
+			} catch {
+				diagnostics.finish(id, outcome: "local error \((error as NSError).code)")
+				NotificationActionLog.log(.warning, operation: "Notification status", message: "Local update failed: \(error.localizedDescription)")
+				return
+			}
+			completion.finish()
+			guard canRunBackgroundWork else {
+				diagnostics.finish(id, outcome: "queued without background time")
+				return
+			}
+			diagnostics.stage(id, "local complete, sending")
+			do {
+				try await account.sendArticleStatus()
+				diagnostics.finish(id, outcome: "send returned")
+			} catch {
+				diagnostics.finish(id, outcome: "send error \((error as NSError).code)")
+				NotificationActionLog.log(.warning, operation: "Notification status", message: "Remote send failed: \(error.localizedDescription)")
+			}
+		}
 		waitForSyncTasksToFinish()
-		Task { @MainActor in
-			defer {
-				self.endArticleStatusSync(reason: "notification-action")
-				if UIApplication.shared.applicationState == .background {
-					self.encodeWidgetDataIfPossible()
-					self.waitForSyncTasksToFinish()
-				}
-			}
-			var markedReferences = Set<NotificationArticleReference>()
-			var accountsToSync = [Account]()
-			for (accountID, references) in Dictionary(grouping: articleReferences, by: \.accountID) {
-				guard let account = AccountManager.shared.existingAccount(accountID: accountID) else { continue }
-				do {
-					let articleIDs = Set(references.map(\.articleID))
-					try await account.markArticles(articleIDs: articleIDs, statusKey: statusKey, flag: true)
-					let articles = await account.fetchArticlesAsync(.articleIDs(articleIDs))
-					markedReferences.formUnion(articles.map { NotificationArticleReference(accountID: $0.accountID, articleID: $0.articleID) })
-					accountsToSync.append(account)
-				} catch {
-					NotificationActionLog.log(.warning, operation: "Notification status", message: "Local update failed: \(error.localizedDescription)")
-				}
-			}
-			if statusKey == .read {
-				let identifiers = NotificationArticleGroup.identifiersToRemove(from: notifications, marked: markedReferences)
-				UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
-			}
-			completion()
-			for account in accountsToSync {
-				do {
-					try await account.syncArticleStatus()
-				} catch {
-					NotificationActionLog.log(.warning, operation: "Notification status", message: "Remote sync failed: \(error.localizedDescription)")
-				}
-			}
-		}
 	}
 
-	private func handleStatusNotification(userInfo: [AnyHashable: Any], statusKey: ArticleStatus.Key, completion: @escaping @Sendable () -> Void) {
-		guard let reference = UserNotificationManager.articleReference(from: userInfo) else {
-			completion()
-			return
+	func notificationGroup(selected: DeliveredArticleNotification) async -> [DeliveredArticleNotification] {
+		await withCheckedContinuation { continuation in
+			UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+				let delivered = notifications.map(UserNotificationManager.snapshot)
+				continuation.resume(returning: NotificationArticleGroup.select(from: delivered, selected: selected))
+			}
 		}
-		markNotificationArticles([reference], statusKey: statusKey, completion: completion)
 	}
 }

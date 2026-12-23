@@ -33,9 +33,13 @@ public actor SyncDatabase {
 		database.vacuum()
 	}
 
+	public func enqueueStatuses(_ statuses: Set<SyncStatus>) throws {
+		try SyncStatusTable.insertStatuses(statuses, database: database)
+	}
+
 	public func insertStatuses(_ statuses: Set<SyncStatus>) {
 		do {
-			try SyncStatusTable.insertStatuses(statuses, database: database)
+			try enqueueStatuses(statuses)
 		} catch {
 			Self.logger.error("\(#function, privacy: .public) — \(self.databasePath, privacy: .public) — \(error.localizedDescription, privacy: .public)")
 		}
@@ -73,9 +77,13 @@ public actor SyncDatabase {
 		}
 	}
 
+	public func acknowledgeStatuses(_ articleIDs: Set<String>, key: SyncStatus.Key?) throws {
+		try SyncStatusTable.deleteSelectedForProcessing(articleIDs, key: key, database: database)
+	}
+
 	public func deleteSelectedForProcessing(_ articleIDs: Set<String>, key: SyncStatus.Key? = nil) {
 		do {
-			try SyncStatusTable.deleteSelectedForProcessing(articleIDs, key: key, database: database)
+			try acknowledgeStatuses(articleIDs, key: key)
 		} catch {
 			Self.logger.error("\(#function, privacy: .public) — \(self.databasePath, privacy: .public) — \(error.localizedDescription, privacy: .public)")
 		}

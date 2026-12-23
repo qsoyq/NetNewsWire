@@ -8,6 +8,7 @@
 
 import UIKit
 import UserNotifications
+import SwiftUI
 import Account
 import ErrorLog
 
@@ -87,6 +88,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	}
 
 	func sceneDidEnterBackground(_ scene: UIScene) {
+		NotificationDiagnostics.shared.event("background")
 		PerformanceDiagnosticLog.event(operation: "Lifecycle", message: "scene-did-enter-background")
 		TimelineMainThreadWatchdog.shared.setActive(false)
 		coordinator.didEnterBackground()
@@ -94,6 +96,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	}
 
 	func sceneWillEnterForeground(_ scene: UIScene) {
+		NotificationDiagnostics.shared.event("foreground")
 		PerformanceDiagnosticLog.beginSession(reason: "scene-will-enter-foreground")
 		TimelineMainThreadWatchdog.shared.setActive(true)
 		PerformanceDiagnosticLog.event(operation: "Lifecycle", message: "scene-will-enter-foreground")
@@ -101,6 +104,20 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 		appDelegate.prepareAccountsForForeground()
 		VideoPlayerManager.shared.synchronizeArticleAfterForeground()
 		coordinator.resetFocus()
+	}
+
+	func sceneDidBecomeActive(_ scene: UIScene) {
+		let diagnostics = NotificationDiagnostics.shared
+		guard diagnostics.needsAttention, let root = window?.rootViewController, root.presentedViewController == nil else { return }
+		let alert = UIAlertController(
+			title: NSLocalizedString("Unfinished Notification Action", comment: "Interrupted notification action"),
+			message: NSLocalizedString("A previous notification action did not finish. The cause is unknown. You can review the record in Settings → Error Log.", comment: "Previous notification action was interrupted"),
+			preferredStyle: .alert)
+		alert.addAction(UIAlertAction(title: NSLocalizedString("Later", comment: "Dismiss notification diagnostics"), style: .cancel))
+		alert.addAction(UIAlertAction(title: NSLocalizedString("Review Diagnostics", comment: "Show notification diagnostics"), style: .default) { [weak root] _ in
+			root?.present(UIHostingController(rootView: NavigationStack { ErrorLogView() }), animated: true)
+		})
+		root.present(alert, animated: true) { diagnostics.acknowledge() }
 	}
 
 	func stateRestorationActivity(for scene: UIScene) -> NSUserActivity? {

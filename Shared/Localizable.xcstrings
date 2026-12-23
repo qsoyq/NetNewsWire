@@ -1,6 +1,76 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Unfinished Notification Action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Unfinished Notification Action" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "上次通知操作未完成" } }
+      }
+    },
+    "A previous notification action did not finish. The cause is unknown. You can review the record in Settings → Error Log." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "A previous notification action did not finish. The cause is unknown. You can review the record in Settings → Error Log." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "上次通知操作中断，原因尚不明确。你可以在「设置 → 错误日志」中查看记录。" } }
+      }
+    },
+    "Later" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Later" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "稍后" } }
+      }
+    },
+    "Review Diagnostics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Review Diagnostics" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "查看诊断" } }
+      }
+    },
+    "Notification Diagnostics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Notification Diagnostics" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "通知操作诊断" } }
+      }
+    },
+    "A previous action was interrupted. Exit cause unknown." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "A previous action was interrupted. Exit cause unknown." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "上次操作中断，退出原因尚不明确。" } }
+      }
+    },
+    "Some diagnostic records could not be saved." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Some diagnostic records could not be saved." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "部分诊断记录未能保存。" } }
+      }
+    },
+    "Recent Notification Actions" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Recent Notification Actions" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "近期通知操作" } }
+      }
+    },
+    "Copy Notification Diagnostics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Copy Notification Diagnostics" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "复制通知诊断" } }
+      }
+    },
+    "Share Notification Diagnostics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Share Notification Diagnostics" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "分享通知诊断" } }
+      }
+    },
     "Select All" : {
       "extractionState" : "manual",
       "localizations" : {

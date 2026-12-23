@@ -32,6 +32,7 @@ public extension Notification.Name {
 	static let AccountDidDownloadArticles = Notification.Name(rawValue: "AccountDidDownloadArticles")
 	static let AccountStateDidChange = Notification.Name(rawValue: "AccountStateDidChange")
 	static let StatusesDidChange = Notification.Name(rawValue: "StatusesDidChange")
+	static let readerStatusProgress = Notification.Name("ReaderStatusProgress")
 	/// Posted when a delegate enqueues one or more status changes for upstream send.
 	/// Distinct from `StatusesDidChange`, which also fires for remote-sourced changes.
 	static let AccountDidQueueArticleStatuses = Notification.Name(rawValue: "AccountDidQueueArticleStatuses")
@@ -523,6 +524,23 @@ public enum FetchType {
 	}
 
 	// MARK: - Syncing Article Status
+
+	public enum NotificationMark: Sendable {
+		case single, group
+	}
+
+	/// The notification handler owns the background time and explicitly sends
+	/// after the local write. A task-local value keeps overlapping actions isolated.
+	@TaskLocal public static var notificationMark: NotificationMark?
+
+	func reportStatusProgress(_ phase: String, count: Int, page: Int = 0) {
+		NotificationCenter.default.post(name: .readerStatusProgress, object: self,
+			userInfo: ["phase": phase, "count": count, "page": page])
+	}
+
+	public func existingReadArticleIDs(in ids: Set<String>) async -> Set<String> {
+		await database.existingReadArticleIDs(in: ids)
+	}
 
 	public func sendArticleStatus() async throws {
 		try await delegate.sendArticleStatus()

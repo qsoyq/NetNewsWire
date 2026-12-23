@@ -492,70 +492,54 @@ struct ReaderAPIUsageLimits {
 			queryItems.append(URLQueryItem(name: "s", value: ReaderState.starred.rawValue))
 		}
 
-		let url = baseURL
-			.appendingPathComponent(ReaderAPIEndpoints.itemIds.rawValue)
-			.appendingQueryItems(queryItems)
-
-		guard let callURL = url else {
-			throw WebserviceError.noURL
-		}
-
-		var request: URLRequest = URLRequest(url: callURL, readerAPICredentials: credentials)
-		addVariantHeaders(&request)
-
-		let (response, entries) = try await session.send(request: request, resultType: ReaderAPIReferenceWrapper.self)
-		noteUsageLimits(from: response)
-
-		guard let entriesItemRefs = entries?.itemRefs, entriesItemRefs.count > 0 else {
-			return [String]()
-		}
-
-		let dateInfo = HTTPDateInfo(urlResponse: response)
-		let itemIDs = entriesItemRefs.compactMap { $0.itemId }
-		pageHandler?(itemIDs.count)
-
-		return try await retrieveItemIDs(type: type, url: callURL, dateInfo: dateInfo, itemIDs: itemIDs, continuation: entries?.continuation, pageHandler: pageHandler)
-	}
-
-	@MainActor func retrieveItemIDs(type: ItemIDType, url: URL, dateInfo: HTTPDateInfo?, itemIDs: [String], continuation: String?, pageHandler: (@MainActor (Int) -> Void)? = nil) async throws -> [String] {
-
-		guard let continuation else {
-			if type == .allForAccount {
-				self.accountSettings?.lastArticleFetchStartTime = dateInfo?.date
-				self.accountSettings?.lastRefreshCompletedDate = Date()
+		let endpoint = baseURL.appendingPathComponent(ReaderAPIEndpoints.itemIds.rawValue)
+		var firstDate: Date?
+		var ids = [String]()
+		var cursors = Set<String>()
+		var cursor: String?
+		repeat {
+			try Task.checkCancellation()
+			var items = queryItems
+			if let cursor {
+				guard cursors.insert(cursor).inserted else {
+					throw ReaderAPIAccountDelegateError.invalidResponse
+				}
+				items.append(URLQueryItem(name: "c", value: cursor))
 			}
-			return itemIDs
+			guard let url = endpoint.appendingQueryItems(items) else {
+				throw WebserviceError.noURL
+			}
+
+			var request = URLRequest(url: url, readerAPICredentials: credentials)
+			addVariantHeaders(&request)
+			let (response, entries) = try await session.send(request: request, resultType: ReaderAPIReferenceWrapper.self)
+			noteUsageLimits(from: response)
+			try Task.checkCancellation()
+			// Never reconcile a partial list as if the missing entries had been read.
+			guard let entries, let refs = entries.itemRefs else {
+				throw ReaderAPIAccountDelegateError.invalidResponse
+			}
+			if cursor == nil {
+				firstDate = HTTPDateInfo(urlResponse: response)?.date
+			}
+			for ref in refs {
+				guard let id = ref.itemId, !id.isEmpty else {
+					throw ReaderAPIAccountDelegateError.invalidResponse
+				}
+				ids.append(id)
+			}
+			if !refs.isEmpty {
+				pageHandler?(refs.count)
+			}
+			cursor = entries.continuation
+		} while cursor != nil && cursor != ""
+
+		try Task.checkCancellation()
+		if type == .allForAccount, !ids.isEmpty {
+			accountSettings?.lastArticleFetchStartTime = firstDate
+			accountSettings?.lastRefreshCompletedDate = Date()
 		}
-
-		guard var urlComponents = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-			throw AccountError.invalidParameter
-		}
-
-		var queryItems = urlComponents.queryItems!.filter({ $0.name != "c" })
-		queryItems.append(URLQueryItem(name: "c", value: continuation))
-		urlComponents.queryItems = queryItems
-
-		guard let callURL = urlComponents.url else {
-			throw WebserviceError.noURL
-		}
-
-		var request: URLRequest = URLRequest(url: callURL, readerAPICredentials: credentials)
-		addVariantHeaders(&request)
-
-		let (response, entries) = try await self.session.send(request: request, resultType: ReaderAPIReferenceWrapper.self)
-		noteUsageLimits(from: response)
-
-		guard let entriesItemRefs = entries?.itemRefs, entriesItemRefs.count > 0 else {
-			return try await retrieveItemIDs(type: type, url: callURL, dateInfo: dateInfo, itemIDs: itemIDs, continuation: entries?.continuation, pageHandler: pageHandler)
-		}
-
-		let pageItemIDs = entriesItemRefs.compactMap { $0.itemId }
-		pageHandler?(pageItemIDs.count)
-
-		var totalItemIDs = itemIDs
-		totalItemIDs.append(contentsOf: pageItemIDs)
-
-		return try await retrieveItemIDs(type: type, url: callURL, dateInfo: dateInfo, itemIDs: totalItemIDs, continuation: entries?.continuation, pageHandler: pageHandler)
+		return ids
 	}
 
     @MainActor func importOPML(opmlData: Data) async throws {

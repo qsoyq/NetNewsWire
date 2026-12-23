@@ -10,7 +10,8 @@ import Foundation
 
 @MainActor public final class AppConfig {
 
-	public static let appName: String = (Bundle.main.infoDictionary!["CFBundleExecutable"]! as! String)
+	// The SwiftPM test runner may have no main Info.plist.
+	public static let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleExecutable") as? String ?? ProcessInfo.processInfo.processName
 
 	public static let cacheFolder: URL = {
 

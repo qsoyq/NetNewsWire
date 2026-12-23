@@ -117,6 +117,16 @@ import ArticlesDatabase
 		#expect(markedUnread == articleIDs)
 		#expect(await database.fetchUnreadCountAsync(feedID: feedID) == 2)
 	}
+
+	@Test func notificationReadVerificationRequiresBothArticleAndPersistedFlag() async {
+		let articles = await seedUnreadArticles(count: 505)
+		let ids = Set(articles.map(\.articleID))
+		let read = Set(articles.prefix(502).map(\.articleID))
+		_ = await database.markAsync(articleIDs: read.union(["status-only"]), statusKey: .read, flag: true)
+		articles.last?.status.setBoolStatus(true, forKey: .read)
+		#expect(await database.existingReadArticleIDs(in: ids.union(["status-only", "missing"])) == read)
+		#expect(await database.existingReadArticleIDs(in: []).isEmpty)
+	}
 }
 
 // MARK: - Helpers

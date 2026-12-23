@@ -368,6 +368,26 @@ public struct ArticleCounts: Sendable {
 
 	// MARK: - ArticleIDs
 
+	/// Verify persisted read flags without loading articles into the body cache.
+	public func existingReadArticleIDs(in ids: Set<String>) async -> Set<String> {
+		guard !ids.isEmpty else {
+			return []
+		}
+		return await withCheckedContinuation { continuation in
+			queue.runInDatabase { database in
+				var read = Set<String>()
+				for batch in Array(ids).chunked(into: 500) {
+					let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(batch.count))
+					let sql = "select articleID from articles join statuses using (articleID) where read=1 and articleID in \(placeholders)"
+					if let rows = database.executeQuery(sql, withArgumentsIn: batch) {
+						read.formUnion(rows.mapToSet { $0.swiftString(forColumn: "articleID") })
+					}
+				}
+				continuation.resume(returning: read)
+			}
+		}
+	}
+
 	/// Fetch the articleIDs of unread articles.
 	public func fetchUnreadArticleIDsAsync() async -> Set<String> {
 		await withCheckedContinuation { continuation in

@@ -101,6 +101,10 @@ import Account
 			return
 		}
 		lastRunWasIdle = false
+		// A notification must not restart a timer invalidated for backgrounding.
+		if Account.notificationMark != nil && internalTimer == nil {
+			return
+		}
 		update()
 	}
 }

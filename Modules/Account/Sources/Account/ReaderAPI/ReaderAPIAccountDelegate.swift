@@ -48,6 +48,7 @@ final class ReaderAPIAccountDelegate: AccountDelegate {
 	private let variant: ReaderAPIVariant
 
 	private let syncDatabase: SyncDatabase
+	private let statusSender = ReaderAPIStatusSender()
 
 	private let caller: ReaderAPICaller
 	private static let logger = Logger(subsystem: Logger.nnwSubsystem, category: "ReaderAPI")
@@ -332,52 +333,73 @@ final class ReaderAPIAccountDelegate: AccountDelegate {
 
 	/// Sends queued local status changes upstream. Returns the count successfully sent.
 	private func sendArticleStatusReturningCount(for account: Account) async throws -> Int {
+		try await statusSender.send {
+			try await uploadQueuedStatuses(for: account)
+		}
+	}
+
+	private func uploadQueuedStatuses(for account: Account) async throws -> Int {
 		Self.logger.debug("ReaderAPIAccountDelegate: sendArticleStatus")
 
 		return try await account.logActivity(kind: .sendArticleStatuses) { () -> Int in
-			let syncStatuses = (try? await self.syncDatabase.selectForProcessing()) ?? Set<SyncStatus>()
-
-			let createUnreadStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.read && $0.flag == false }
-			let deleteUnreadStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.read && $0.flag == true }
-			let createStarredStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.starred && $0.flag == true }
-			let deleteStarredStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.starred && $0.flag == false }
-
-			var sentCount = 0
-			var savedError: Error?
-
-			do {
-				sentCount += try await sendArticleStatuses(createUnreadStatuses, account: account, label: "unread", apiCall: caller.createUnreadEntries)
-			} catch {
-				savedError = error
+			// Keep the in-memory queue and SQLite parameter count bounded even
+			// after a long period offline. A failed acknowledgement must stop
+			// the loop rather than repeatedly selecting the same rows.
+			let limit = 1_000
+			var total = 0
+			var page = 0
+			while true {
+				try Task.checkCancellation()
+				let statuses = try await syncDatabase.selectForProcessing(limit: limit)
+				page += 1
+				account.reportStatusProgress("upload", count: statuses.count, page: page)
+				total += try await uploadBatch(statuses, for: account)
+				if statuses.count < limit { return total }
 			}
-
-			do {
-				sentCount += try await sendArticleStatuses(deleteUnreadStatuses, account: account, label: "read", apiCall: caller.deleteUnreadEntries)
-			} catch {
-				savedError = error
-			}
-
-			do {
-				sentCount += try await sendArticleStatuses(createStarredStatuses, account: account, label: "starred", apiCall: caller.createStarredEntries)
-			} catch {
-				savedError = error
-			}
-
-			do {
-				sentCount += try await sendArticleStatuses(deleteStarredStatuses, account: account, label: "unstarred", apiCall: caller.deleteStarredEntries)
-			} catch {
-				savedError = error
-			}
-
-			if let savedError {
-				// A 429 gets one Error Log entry from noteRateLimited, not one per send.
-				if !rateLimiter.isRateLimitError(savedError) {
-					account.postSyncError(savedError, operation: "Sending article status")
-				}
-				throw savedError
-			}
-			return sentCount
 		}
+	}
+
+	private func uploadBatch(_ syncStatuses: Set<SyncStatus>, for account: Account) async throws -> Int {
+		let createUnreadStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.read && $0.flag == false }
+		let deleteUnreadStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.read && $0.flag == true }
+		let createStarredStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.starred && $0.flag == true }
+		let deleteStarredStatuses = syncStatuses.filter { $0.key == SyncStatus.Key.starred && $0.flag == false }
+
+		var sentCount = 0
+		var savedError: Error?
+
+		do {
+			sentCount += try await sendArticleStatuses(createUnreadStatuses, account: account, label: "unread", apiCall: caller.createUnreadEntries)
+		} catch {
+			savedError = error
+		}
+
+		do {
+			sentCount += try await sendArticleStatuses(deleteUnreadStatuses, account: account, label: "read", apiCall: caller.deleteUnreadEntries)
+		} catch {
+			savedError = error
+		}
+
+		do {
+			sentCount += try await sendArticleStatuses(createStarredStatuses, account: account, label: "starred", apiCall: caller.createStarredEntries)
+		} catch {
+			savedError = error
+		}
+
+		do {
+			sentCount += try await sendArticleStatuses(deleteStarredStatuses, account: account, label: "unstarred", apiCall: caller.deleteStarredEntries)
+		} catch {
+			savedError = error
+		}
+
+		if let savedError {
+			// A 429 gets one Error Log entry from noteRateLimited, not one per send.
+			if !rateLimiter.isRateLimitError(savedError) {
+				account.postSyncError(savedError, operation: "Sending article status")
+			}
+			throw savedError
+		}
+		return sentCount
 	}
 
 	@MainActor func refreshArticleStatus() async throws {
@@ -408,7 +430,7 @@ final class ReaderAPIAccountDelegate: AccountDelegate {
 			var savedError: Error?
 
 			do {
-				let articleIDs = try await caller.retrieveItemIDs(type: .unread, pageHandler: articleIDPageHandler(for: account, kind: .refreshArticleStatuses))
+				let articleIDs = try await caller.retrieveItemIDs(type: .unread, pageHandler: articleIDPageHandler(for: account, kind: .refreshArticleStatuses, list: "unread"))
 				changedCount += await syncArticleReadState(account: account, articleIDs: articleIDs)
 			} catch {
 				savedError = error
@@ -416,7 +438,7 @@ final class ReaderAPIAccountDelegate: AccountDelegate {
 			}
 
 			do {
-				let articleIDs = try await caller.retrieveItemIDs(type: .starred, pageHandler: articleIDPageHandler(for: account, kind: .refreshArticleStatuses))
+				let articleIDs = try await caller.retrieveItemIDs(type: .starred, pageHandler: articleIDPageHandler(for: account, kind: .refreshArticleStatuses, list: "starred"))
 				changedCount += await syncArticleStarredState(account: account, articleIDs: articleIDs)
 			} catch {
 				if savedError == nil {
@@ -767,11 +789,17 @@ final class ReaderAPIAccountDelegate: AccountDelegate {
 			SyncStatus(articleID: articleID, key: SyncStatus.Key(statusKey), flag: flag)
 		})
 
-		await syncDatabase.insertStatuses(syncStatuses)
 		if !syncStatuses.isEmpty {
+			try await syncDatabase.enqueueStatuses(syncStatuses)
 			NotificationCenter.default.post(name: .AccountDidQueueArticleStatuses, object: account)
 		}
-		if let count = try? await syncDatabase.selectPendingCount(), count > 100 {
+		let pending = try? await syncDatabase.selectPendingCount()
+		if Account.notificationMark != nil {
+			account.reportStatusProgress("changed", count: syncStatuses.count)
+			if let pending { account.reportStatusProgress("queued", count: pending) }
+			return
+		}
+		if let pending, pending > 100 {
 			// Flush in the background so marking doesn't block the caller
 			// <https://github.com/Ranchero-Software/NetNewsWire/issues/5273>
 			Task { try? await sendArticleStatus() }
@@ -883,9 +911,12 @@ private extension ReaderAPIAccountDelegate {
 
 	/// Returns a per-page handler for paginated `retrieveItemIDs` calls, logging each
 	/// page as a numbered sub-activity of `kind` reporting the page's article-ID count.
-	func articleIDPageHandler(for account: Account, kind: ActivityKind) -> @MainActor (Int) -> Void {
+	func articleIDPageHandler(for account: Account, kind: ActivityKind, list: String = "articles") -> @MainActor (Int) -> Void {
 		let owner = account.activityOwner
+		var page = 0
 		return { count in
+			page += 1
+			account.reportStatusProgress(list, count: count, page: page)
 			let detail = ActivityLog.shared.nextTaskNumberString()
 			ActivityLog.shared.logCompletedActivity(owner: owner, kind: kind, detail: detail, message: "\(count) article IDs")
 		}
@@ -1145,7 +1176,7 @@ private extension ReaderAPIAccountDelegate {
 		if !unsendableArticleIDs.isEmpty {
 			Self.logger.error("ReaderAPIAccountDelegate: dropping \(unsendableArticleIDs.count) unsendable article IDs from the status queue")
 			account.postSyncError(ReaderAPIAccountDelegateError.unsendableStatuses(unsendableArticleIDs.count), operation: "Sending article status")
-			await syncDatabase.deleteSelectedForProcessing(unsendableArticleIDs, key: key)
+			try await syncDatabase.acknowledgeStatuses(unsendableArticleIDs, key: key)
 		}
 		let sendableArticleIDs = articleIDs.filter { articleIDIsSendable($0) }
 
@@ -1153,10 +1184,10 @@ private extension ReaderAPIAccountDelegate {
 		var savedError: Error?
 		let articleIDGroups = sendableArticleIDs.chunked(into: 1000)
 		for articleIDGroup in articleIDGroups {
-
+			try Task.checkCancellation()
 			do {
 				try await account.logRefreshPage(kind: .sendArticleStatuses, message: { _ in "\(articleIDGroup.count) \(label)" }, { try await apiCall(articleIDGroup) })
-				await syncDatabase.deleteSelectedForProcessing(Set(articleIDGroup), key: key)
+				try await syncDatabase.acknowledgeStatuses(Set(articleIDGroup), key: key)
 				sentCount += articleIDGroup.count
 			} catch {
 				savedError = error
