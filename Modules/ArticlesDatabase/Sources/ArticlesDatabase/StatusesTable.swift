@@ -34,32 +34,44 @@ final class StatusesTable: DatabaseTable, Sendable {
 	func ensureStatusesForArticleIDs(_ articleIDs: Set<String>, _ read: Bool, _ database: FMDatabase) -> ([String: ArticleStatus], Set<String>) {
 
 		#if DEBUG
-		// Check for missing statuses  — this asserts that all the passed-in articleIDs exist in the statuses table.
+		// Check for missing statuses  — this asserts that all the passed-in articleIDs exist in the statuses table.
 		defer {
-			if let resultSet = self.selectRowsWhere(key: DatabaseKey.articleID, inValues: Array(articleIDs), in: database) {
-				let fetchedStatuses = resultSet.mapToSet(statusWithRow)
-				let fetchedArticleIDs = Set(fetchedStatuses.map { $0.articleID })
-				assert(fetchedArticleIDs == articleIDs)
+			var fetchedArticleIDs = Set<String>()
+			let allIDs = Array(articleIDs)
+			for chunkStart in stride(from: 0, to: allIDs.count, by: 500) {
+				let chunk = Array(allIDs[chunkStart..<min(chunkStart + 500, allIDs.count)])
+				if let resultSet = self.selectRowsWhere(key: DatabaseKey.articleID, inValues: chunk, in: database) {
+					let fetchedStatuses = resultSet.mapToSet(statusWithRow)
+					fetchedArticleIDs.formUnion(fetchedStatuses.map { $0.articleID })
+				}
 			}
+			assert(fetchedArticleIDs == articleIDs)
 		}
 		#endif
 
-		// Check cache.
-		let articleIDsMissingCachedStatus = articleIDsWithNoCachedStatus(articleIDs)
+		// Hold strong references for the duration of this call because StatusCache stores weak references.
+		var resolvedStatuses = statusesDictionary(articleIDs)
+		let articleIDsMissingCachedStatus = articleIDs.filter { resolvedStatuses[$0] == nil }
 		if articleIDsMissingCachedStatus.isEmpty {
-			return (statusesDictionary(articleIDs), Set<String>())
+			return (resolvedStatuses, Set<String>())
 		}
 
 		// Check database.
-		fetchAndCacheStatusesForArticleIDs(articleIDsMissingCachedStatus, database)
-
-		let articleIDsNeedingStatus = self.articleIDsWithNoCachedStatus(articleIDs)
-		if !articleIDsNeedingStatus.isEmpty {
-			// Create new statuses.
-			self.createAndSaveStatusesForArticleIDs(articleIDsNeedingStatus, read, database)
+		let fetchedStatuses = fetchAndCacheStatusesForArticleIDs(Set(articleIDsMissingCachedStatus), database)
+		for (articleID, status) in fetchedStatuses {
+			resolvedStatuses[articleID] = status
 		}
 
-		return (statusesDictionary(articleIDs), articleIDsNeedingStatus)
+		let articleIDsNeedingStatus = Set(articleIDsMissingCachedStatus.filter { resolvedStatuses[$0] == nil })
+		if !articleIDsNeedingStatus.isEmpty {
+			// Create new statuses.
+			let createdStatuses = createAndSaveStatusesForArticleIDs(articleIDsNeedingStatus, read, database)
+			for (articleID, status) in createdStatuses {
+				resolvedStatuses[articleID] = status
+			}
+		}
+
+		return (resolvedStatuses, articleIDsNeedingStatus)
 	}
 
 	// MARK: - Marking
@@ -207,27 +219,35 @@ final class StatusesTable: DatabaseTable, Sendable {
 		}
 
 		let articleStatus = ArticleStatus(articleID: articleID, dateArrived: dateArrived, row: row)
-		cache.addStatusIfNotCached(articleStatus)
+		return cache.addOrReturnExisting(articleStatus)
+	}
 
-		return articleStatus
+	func statusWithRow(_ row: FMResultSet, articleID: String, dateArrivedIndex: Int32, readIndex: Int32, starredIndex: Int32) -> ArticleStatus? {
+		if let cachedStatus = cache[articleID] {
+			return cachedStatus
+		}
+
+		guard dateArrivedIndex >= 0, let dateArrived = row.date(forColumnIndex: dateArrivedIndex) else {
+			return nil
+		}
+
+		let articleStatus = ArticleStatus(articleID: articleID, dateArrived: dateArrived, row: row, readIndex: readIndex, starredIndex: starredIndex)
+		return cache.addOrReturnExisting(articleStatus)
 	}
 
 	func statusesDictionary(_ articleIDs: Set<String>) -> [String: ArticleStatus] {
-		var d = [String: ArticleStatus]()
-
-		for articleID in articleIDs {
-			if let articleStatus = cache[articleID] {
-				d[articleID] = articleStatus
-			}
-		}
-
-		return d
+		return cache.statusesDictionary(for: articleIDs)
 	}
 
 	// MARK: - Cleanup
 
 	func removeStatuses(_ articleIDs: Set<String>, _ database: FMDatabase) {
 		deleteRowsWhere(key: DatabaseKey.articleID, equalsAnyValue: Array(articleIDs), in: database)
+		cache.remove(articleIDs)
+	}
+
+	func compactCache() {
+		cache.compact()
 	}
 }
 
@@ -287,21 +307,40 @@ private extension StatusesTable {
 		self.insertRows(statusArray, insertType: .orIgnore, in: database)
 	}
 
-	func createAndSaveStatusesForArticleIDs(_ articleIDs: Set<String>, _ read: Bool, _ database: FMDatabase) {
+	func createAndSaveStatusesForArticleIDs(_ articleIDs: Set<String>, _ read: Bool, _ database: FMDatabase) -> [String: ArticleStatus] {
 		let now = Date()
-		let statuses = Set(articleIDs.map { ArticleStatus(articleID: $0, read: read, dateArrived: now) })
-		cache.addIfNotCached(statuses)
-
-		saveStatuses(statuses, database)
-	}
-
-	func fetchAndCacheStatusesForArticleIDs(_ articleIDs: Set<String>, _ database: FMDatabase) {
-		guard let resultSet = self.selectRowsWhere(key: DatabaseKey.articleID, inValues: Array(articleIDs), in: database) else {
-			return
+		var created = [String: ArticleStatus]()
+		created.reserveCapacity(articleIDs.count)
+		var statusesToSave = Set<ArticleStatus>()
+		statusesToSave.reserveCapacity(articleIDs.count)
+		for articleID in articleIDs {
+			let status = cache.addOrReturnExisting(ArticleStatus(articleID: articleID, read: read, dateArrived: now))
+			created[articleID] = status
+			statusesToSave.insert(status)
 		}
 
-		let statuses = resultSet.mapToSet(self.statusWithRow)
-		self.cache.addIfNotCached(statuses)
+		saveStatuses(statusesToSave, database)
+		return created
+	}
+
+	func fetchAndCacheStatusesForArticleIDs(_ articleIDs: Set<String>, _ database: FMDatabase) -> [String: ArticleStatus] {
+		guard !articleIDs.isEmpty else {
+			return [:]
+		}
+		var fetched = [String: ArticleStatus]()
+		fetched.reserveCapacity(articleIDs.count)
+		let allIDs = Array(articleIDs)
+		for chunkStart in stride(from: 0, to: allIDs.count, by: 500) {
+			let chunk = Array(allIDs[chunkStart..<min(chunkStart + 500, allIDs.count)])
+			guard let resultSet = self.selectRowsWhere(key: DatabaseKey.articleID, inValues: chunk, in: database) else {
+				continue
+			}
+			let statuses = resultSet.mapToSet(self.statusWithRow)
+			for status in statuses {
+				fetched[status.articleID] = status
+			}
+		}
+		return fetched
 	}
 
 	// MARK: - Marking
@@ -310,10 +349,18 @@ private extension StatusesTable {
 		guard !articleIDs.isEmpty else {
 			return
 		}
-		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(articleIDs.count))
-		let sql = "update statuses set \(statusKey.rawValue)=? where articleID in \(placeholders) and \(statusKey.rawValue)!=?;"
-		let parameters: [Any] = [flag] + Array(articleIDs) + [flag]
-		database.executeUpdate(sql, withArgumentsIn: parameters)
+		let allIDs = Array(articleIDs)
+		for chunkStart in stride(from: 0, to: allIDs.count, by: 500) {
+			let chunk = Array(allIDs[chunkStart..<min(chunkStart + 500, allIDs.count)])
+			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(chunk.count))
+			let sql = "update statuses set \(statusKey.rawValue)=? where articleID in \(placeholders) and \(statusKey.rawValue)!=?;"
+			var parameters = [Any]()
+			parameters.reserveCapacity(chunk.count + 2)
+			parameters.append(flag)
+			parameters.append(contentsOf: chunk)
+			parameters.append(flag)
+			database.executeUpdate(sql, withArgumentsIn: parameters)
+		}
 	}
 
 }
@@ -321,38 +368,83 @@ private extension StatusesTable {
 // MARK: - StatusCache
 
 private final class StatusCache: Sendable {
+	private struct WeakStatus {
+		weak var value: ArticleStatus?
+	}
+
 	private struct State {
-		var dictionary = [String: ArticleStatus]()
+		var dictionary = [String: WeakStatus]()
+		var writesSinceCompaction = 0
 	}
 
 	private let state = OSAllocatedUnfairLock(initialState: State())
 
-	func addStatusIfNotCached(_ status: ArticleStatus) {
-		addIfNotCached(Set([status]))
+	func addOrReturnExisting(_ status: ArticleStatus) -> ArticleStatus {
+		state.withLock { state in
+			if let existing = state.dictionary[status.articleID]?.value {
+				return existing
+			}
+			state.dictionary[status.articleID] = WeakStatus(value: status)
+			state.writesSinceCompaction += 1
+			if state.writesSinceCompaction >= 2000 {
+				state.writesSinceCompaction = 0
+				state.dictionary = state.dictionary.filter { $0.value.value != nil }
+			}
+			return status
+		}
 	}
 
-	func addIfNotCached(_ statuses: Set<ArticleStatus>) {
-		// Does not replace already cached statuses.
+	func statusesDictionary(for articleIDs: Set<String>) -> [String: ArticleStatus] {
 		state.withLock { state in
-			for status in statuses {
-				let articleID = status.articleID
-				if state.dictionary[articleID] == nil {
-					state.dictionary[articleID] = status
+			var result = [String: ArticleStatus]()
+			for articleID in articleIDs {
+				if let status = state.dictionary[articleID]?.value {
+					result[articleID] = status
 				}
 			}
+			return result
 		}
 	}
 
 	var allStatuses: Set<ArticleStatus> {
-		state.withLock { Set($0.dictionary.values) }
+		state.withLock { state in
+			var result = Set<ArticleStatus>()
+			for weakStatus in state.dictionary.values {
+				if let status = weakStatus.value {
+					result.insert(status)
+				}
+			}
+			return result
+		}
+	}
+
+	func remove(_ articleIDs: Set<String>) {
+		state.withLock { state in
+			for articleID in articleIDs {
+				state.dictionary[articleID] = nil
+			}
+		}
+	}
+
+	func compact() {
+		state.withLock { state in
+			state.writesSinceCompaction = 0
+			state.dictionary = state.dictionary.filter { $0.value.value != nil }
+		}
 	}
 
 	subscript(_ articleID: String) -> ArticleStatus? {
 		get {
-			state.withLock { $0.dictionary[articleID] }
+			state.withLock { $0.dictionary[articleID]?.value }
 		}
 		set {
-			state.withLock { $0.dictionary[articleID] = newValue }
+			state.withLock { state in
+				if let newValue {
+					state.dictionary[articleID] = WeakStatus(value: newValue)
+				} else {
+					state.dictionary[articleID] = nil
+				}
+			}
 		}
 	}
 }

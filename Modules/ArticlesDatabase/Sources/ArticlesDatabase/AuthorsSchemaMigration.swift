@@ -30,6 +30,11 @@ struct AuthorsSchemaMigration: Sendable {
 	private static let logger = Logger(subsystem: Logger.nnwSubsystem, category: "AuthorsSchemaMigration")
 
 	func run() async {
+		let legacyPresent = await hasLegacyTables()
+		guard legacyPresent else {
+			return
+		}
+
 		let startTime = Date()
 		var totalCount = 0
 		var didLogStart = false
@@ -61,6 +66,15 @@ struct AuthorsSchemaMigration: Sendable {
 }
 
 private extension AuthorsSchemaMigration {
+
+	func hasLegacyTables() async -> Bool {
+		await withCheckedContinuation { continuation in
+			queue.runInDatabase { database in
+				let exists = database.tableExists("authorsLookup") || database.tableExists("authors")
+				continuation.resume(returning: exists)
+			}
+		}
+	}
 
 	func fetchNextBatch(limit: Int) async -> Set<String> {
 		await withCheckedContinuation { continuation in

@@ -70,35 +70,84 @@ public struct ArticleCounts: Sendable {
 		self.retentionStyle = retentionStyle
 		self.accountID = accountID
 
-		queue.runCreateStatements(ArticlesDatabase.tableCreationStatements)
-		queue.runInDatabase { database in
-			Self.logger.debug("ArticlesDatabase: creating tables \(accountID, privacy: .public)")
-			if !self.articlesTable.containsColumn("searchRowID", in: database) {
-				database.executeStatements("ALTER TABLE articles add column searchRowID INTEGER;")
-			}
-			if !self.articlesTable.containsColumn("markdown", in: database) {
-				Self.logger.debug("ArticlesDatabase: adding markdown column \(accountID, privacy: .public)")
-				database.executeStatements("ALTER TABLE articles add column markdown TEXT;")
-			}
-			if !self.articlesTable.containsColumn("authors", in: database) {
-				Self.logger.debug("ArticlesDatabase: adding authors column \(accountID, privacy: .public)")
-				database.executeStatements("ALTER TABLE articles add column authors TEXT;")
-			}
-			database.executeStatements("CREATE INDEX if not EXISTS articles_searchRowID on articles(searchRowID);")
-			database.executeStatements("DROP TABLE if EXISTS tags;DROP INDEX if EXISTS tags_tagName_index;DROP INDEX if EXISTS articles_feedID_index;DROP INDEX if EXISTS statuses_read_index;DROP TABLE if EXISTS attachments;DROP TABLE if EXISTS attachmentsLookup;")
-		}
+		let isInMemory = databaseFilePath.isEmpty || databaseFilePath == ":memory:"
+		let currentSchemaVersion = 2
 
-		DispatchQueue.main.async {
-			self.articlesTable.indexUnindexedArticles()
-		}
+		let needsSchemaSetup: Bool = {
+			let schemaVersionLock = OSAllocatedUnfairLock(initialState: 0)
+			let tableStatements = Self.tableCreationStatements
+			queue.runInDatabaseSync { database in
+				var currentVersion = 0
+				if let rs = database.executeQuery("PRAGMA user_version;", withArgumentsIn: nil) {
+					if rs.next() {
+						currentVersion = Int(rs.int(forColumnIndex: 0))
+					}
+					rs.close()
+				}
+				let detectedVersion = currentVersion
+				schemaVersionLock.withLock { $0 = detectedVersion }
+				if detectedVersion < currentSchemaVersion {
+					Self.logger.debug("ArticlesDatabase: creating or migrating schema v\(detectedVersion) -> v\(currentSchemaVersion) \(accountID, privacy: .public)")
+					database.runCreateStatements(tableStatements)
+					if !self.articlesTable.containsColumn("searchRowID", in: database) {
+						database.executeStatements("ALTER TABLE articles add column searchRowID INTEGER;")
+					}
+					if !self.articlesTable.containsColumn("markdown", in: database) {
+						Self.logger.debug("ArticlesDatabase: adding markdown column \(accountID, privacy: .public)")
+						database.executeStatements("ALTER TABLE articles add column markdown TEXT;")
+					}
+					if !self.articlesTable.containsColumn("authors", in: database) {
+						Self.logger.debug("ArticlesDatabase: adding authors column \(accountID, privacy: .public)")
+						database.executeStatements("ALTER TABLE articles add column authors TEXT;")
+					}
+					database.executeStatements("""
+						CREATE INDEX if not EXISTS articles_searchRowID on articles(searchRowID);
+						CREATE INDEX if not EXISTS statuses_unread_articleID on statuses (articleID) where read = 0;
+						CREATE INDEX if not EXISTS statuses_starred_true_articleID on statuses (articleID) where starred = 1;
+						CREATE INDEX if not EXISTS statuses_read_unstarred_dateArrived on statuses (dateArrived, articleID) where read = 1 and starred = 0;
+						CREATE INDEX if not EXISTS statuses_dateArrived_articleID on statuses (dateArrived, articleID);
+						DROP TABLE if EXISTS tags;
+						DROP INDEX if EXISTS tags_tagName_index;
+						DROP INDEX if EXISTS articles_feedID_index;
+						DROP INDEX if EXISTS statuses_read_index;
+						DROP INDEX if EXISTS statuses_starred_index;
+						DROP TABLE if EXISTS attachments;
+						DROP TABLE if EXISTS attachmentsLookup;
+						PRAGMA user_version = \(currentSchemaVersion);
+					""")
+				}
+			}
+			return schemaVersionLock.withLock { $0 < currentSchemaVersion }
+		}()
 
-		// Backfill the authors JSON column cooperatively, yielding between batches
-		// so that other database work (fetches, etc.) can interleave.
-		Task.detached { [accountID, queue, articlesTable] in
-			let migration = AuthorsSchemaMigration(accountID: accountID, queue: queue, invalidateAuthorFeedIDs: {
-				articlesTable.invalidateAuthorFeedIDs()
-			})
-			await migration.run()
+		let deferMaintenance = !Platform.isRunningUnitTests && !isInMemory
+		if deferMaintenance {
+			// Defer indexing and legacy migration past initial unread-count and timeline queries
+			// so cold start and notification jumps never queue behind maintenance writes.
+			DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+				self?.articlesTable.indexUnindexedArticles()
+			}
+			if needsSchemaSetup {
+				Task.detached(priority: .utility) { [accountID, queue, articlesTable] in
+					try? await Task.sleep(for: .seconds(3))
+					let migration = AuthorsSchemaMigration(accountID: accountID, queue: queue, invalidateAuthorFeedIDs: {
+						articlesTable.invalidateAuthorFeedIDs()
+					})
+					await migration.run()
+				}
+			}
+		} else {
+			DispatchQueue.main.async {
+				self.articlesTable.indexUnindexedArticles()
+			}
+			if needsSchemaSetup {
+				Task.detached { [accountID, queue, articlesTable] in
+					let migration = AuthorsSchemaMigration(accountID: accountID, queue: queue, invalidateAuthorFeedIDs: {
+						articlesTable.invalidateAuthorFeedIDs()
+					})
+					await migration.run()
+				}
+			}
 		}
 	}
 
@@ -449,7 +498,7 @@ public struct ArticleCounts: Sendable {
 	/// This does not empty *all* caches — just the ones that are empty-able.
 	public func emptyCaches() {
 		Self.logger.debug("ArticlesDatabase: \(#function, privacy: .public) \(self.accountID, privacy: .public)")
-		articlesTable.emptyCaches()
+		articlesTable.emptyCaches(checkpoint: true)
 	}
 
 	// MARK: - Cleanup
@@ -480,7 +529,13 @@ private extension ArticlesDatabase {
 
 	CREATE INDEX if not EXISTS articles_feedID_datePublished_articleID on articles (feedID, datePublished, articleID);
 
-	CREATE INDEX if not EXISTS statuses_starred_index on statuses (starred);
+	CREATE INDEX if not EXISTS statuses_unread_articleID on statuses (articleID) where read = 0;
+
+	CREATE INDEX if not EXISTS statuses_starred_true_articleID on statuses (articleID) where starred = 1;
+
+	CREATE INDEX if not EXISTS statuses_read_unstarred_dateArrived on statuses (dateArrived, articleID) where read = 1 and starred = 0;
+
+	CREATE INDEX if not EXISTS statuses_dateArrived_articleID on statuses (dateArrived, articleID);
 
 	CREATE VIRTUAL TABLE if not EXISTS search using fts4(title, body);
 

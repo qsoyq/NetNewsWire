@@ -22,7 +22,45 @@ final class ArticlesTable: DatabaseTable, Sendable {
 	private let statusesTable: StatusesTable
 	private let searchTable: SearchTable
 	private let retentionStyle: ArticlesDatabase.RetentionStyle
-	private let articlesCache = OSAllocatedUnfairLock(initialState: [String: Article]())
+	private struct BoundedArticleCache {
+		private static let halfCapacity = 250
+		private var current = [String: Article]()
+		private var previous = [String: Article]()
+
+		mutating func get(_ articleID: String) -> Article? {
+			if let article = current[articleID] {
+				return article
+			}
+			if let article = previous.removeValue(forKey: articleID) {
+				insert(article)
+				return article
+			}
+			return nil
+		}
+
+		mutating func insert(_ article: Article) {
+			let articleID = article.articleID
+			if current[articleID] == nil, current.count >= Self.halfCapacity {
+				previous = current
+				current = [:]
+				current.reserveCapacity(Self.halfCapacity)
+			}
+			current[articleID] = article
+			previous[articleID] = nil
+		}
+
+		mutating func remove(_ articleID: String) {
+			current[articleID] = nil
+			previous[articleID] = nil
+		}
+
+		mutating func removeAll() {
+			current.removeAll()
+			previous.removeAll()
+		}
+	}
+
+	private let articlesCache = OSAllocatedUnfairLock(initialState: BoundedArticleCache())
 	// Accessed only on the database queue; the lock provides checked Sendable storage.
 	private let authorFeedIDs = OSAllocatedUnfairLock<[String: Set<String>]?>(initialState: nil)
 
@@ -245,36 +283,46 @@ final class ArticlesTable: DatabaseTable, Sendable {
 	// MARK: - Fetching Articles for Indexer
 
 	func fetchArticleSearchInfos(_ articleIDs: Set<String>, in database: FMDatabase) -> Set<ArticleSearchInfo>? {
-		let parameters = articleIDs.map { $0 as AnyObject }
-		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(articleIDs.count))
-		let query = "select articleID, title, contentHTML, contentText, summary, searchRowID, authors from articles where articleID in \(placeholders);"
+		guard !articleIDs.isEmpty else {
+			return Set<ArticleSearchInfo>()
+		}
+		var result = Set<ArticleSearchInfo>()
+		let allIDs = Array(articleIDs)
+		let decoder = JSONDecoder()
+		for chunkStart in stride(from: 0, to: allIDs.count, by: 500) {
+			let chunk = Array(allIDs[chunkStart..<min(chunkStart + 500, allIDs.count)])
+			let parameters = chunk.map { $0 as AnyObject }
+			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(chunk.count))
+			let query = "select articleID, title, contentHTML, contentText, summary, searchRowID, authors from articles where articleID in \(placeholders);"
 
-		if let resultSet = database.executeQuery(query, withArgumentsIn: parameters) {
-			return resultSet.mapToSet { (row) -> ArticleSearchInfo? in
-				let articleID = row.swiftString(forColumn: DatabaseKey.articleID)!
-				let title = row.swiftString(forColumn: DatabaseKey.title)
-				let contentHTML = row.swiftString(forColumn: DatabaseKey.contentHTML)
-				let contentText = row.swiftString(forColumn: DatabaseKey.contentText)
-				let summary = row.swiftString(forColumn: DatabaseKey.summary)
-				let authorsNames = Self.authorsNames(from: row)
+			if let resultSet = database.executeQuery(query, withArgumentsIn: parameters) {
+				let chunkInfos = resultSet.mapToSet { (row) -> ArticleSearchInfo? in
+					let articleID = row.swiftString(forColumn: DatabaseKey.articleID)!
+					let title = row.swiftString(forColumn: DatabaseKey.title)
+					let contentHTML = row.swiftString(forColumn: DatabaseKey.contentHTML)
+					let contentText = row.swiftString(forColumn: DatabaseKey.contentText)
+					let summary = row.swiftString(forColumn: DatabaseKey.summary)
+					let authorsNames = Self.authorsNames(from: row, decoder: decoder)
 
-				let searchRowIDObject = row.object(forColumnName: DatabaseKey.searchRowID)
-				var searchRowID: Int?
-				if searchRowIDObject != nil && !(searchRowIDObject is NSNull) {
-					searchRowID = Int(row.longLongInt(forColumn: DatabaseKey.searchRowID))
+					let searchRowIDObject = row.object(forColumnName: DatabaseKey.searchRowID)
+					var searchRowID: Int?
+					if searchRowIDObject != nil && !(searchRowIDObject is NSNull) {
+						searchRowID = Int(row.longLongInt(forColumn: DatabaseKey.searchRowID))
+					}
+
+					return ArticleSearchInfo(articleID: articleID, title: title, contentHTML: contentHTML, contentText: contentText, summary: summary, authorsNames: authorsNames, searchRowID: searchRowID)
 				}
-
-				return ArticleSearchInfo(articleID: articleID, title: title, contentHTML: contentHTML, contentText: contentText, summary: summary, authorsNames: authorsNames, searchRowID: searchRowID)
+				result.formUnion(chunkInfos)
 			}
 		}
-		return nil
+		return result
 	}
 
-	private static func authorsNames(from row: FMResultSet) -> String? {
+	private static func authorsNames(from row: FMResultSet, decoder: JSONDecoder) -> String? {
 		guard let json = row.swiftString(forColumn: DatabaseKey.authors), !json.isEmpty, let data = json.data(using: .utf8) else {
 			return nil
 		}
-		guard let authors = Author.authorsWithJSON(data) else {
+		guard let authors = try? decoder.decode([Author].self, from: data) else {
 			return nil
 		}
 		let names = authors.compactMap { $0.name }
@@ -323,7 +371,7 @@ final class ArticlesTable: DatabaseTable, Sendable {
 				return
 			}
 
-			let fetchedArticles = self.fetchArticlesForFeedID(feedID, database) // 4
+			let fetchedArticles = self.fetchArticles(articleIDs: articleIDs, database) // 4
 			let fetchedArticlesDictionary = fetchedArticles.dictionary()
 
 			let newArticles = self.findAndSaveNewArticles(incomingArticles, fetchedArticlesDictionary, database) // 5
@@ -333,9 +381,12 @@ final class ArticlesTable: DatabaseTable, Sendable {
 			let articlesToDelete: Set<Article>
 			if deleteOlder {
 				let cutoffDate = Date().bySubtracting(days: 30)
-				articlesToDelete = fetchedArticles.filter { (article) -> Bool in
-					return !article.status.starred && article.status.dateArrived < cutoffDate && !articleIDs.contains(article.articleID)
-				}
+				let oldCandidates = self.fetchArticlesWithWhereClause(
+					database,
+					whereClause: "articles.feedID = ? and starred = 0 and dateArrived < ?",
+					parameters: [feedID as AnyObject, cutoffDate as AnyObject]
+				)
+				articlesToDelete = oldCandidates.filter { !articleIDs.contains($0.articleID) }
 			} else {
 				articlesToDelete = Set<Article>()
 			}
@@ -441,7 +492,7 @@ final class ArticlesTable: DatabaseTable, Sendable {
 
 		queue.runInDatabase { database in
 			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(feedIDs.count))
-			let sql = "select distinct feedID, count(*) from articles natural join statuses where feedID in \(placeholders) and read=0 group by feedID;"
+			let sql = "select feedID, count(*) from articles natural join statuses where feedID in \(placeholders) and read=0 group by feedID;"
 
 			let parameters = Array(feedIDs) as [Any]
 
@@ -598,19 +649,26 @@ final class ArticlesTable: DatabaseTable, Sendable {
 	// MARK: - Indexing
 
 	func indexUnindexedArticles() {
-		queue.runInDatabase { database in
-			let sql = "select articleID from articles where searchRowID is null limit 500;"
+		queue.runInTransaction { database in
+			let sql = "select articleID from articles where searchRowID is null limit 200;"
 			guard let resultSet = database.executeQuery(sql, withArgumentsIn: nil) else {
 				return
 			}
-			let articleIDs = resultSet.mapToSet { $0.swiftString(forColumn: DatabaseKey.articleID) }
+			let articleIDs = resultSet.mapToSet { $0.swiftString(forColumnIndex: 0) }
 			if articleIDs.isEmpty {
 				return
 			}
 			self.searchTable.ensureIndexedArticles(articleIDs, database)
 
-			DispatchQueue.main.async {
-				self.indexUnindexedArticles()
+			if Platform.isRunningUnitTests {
+				DispatchQueue.main.async {
+					self.indexUnindexedArticles()
+				}
+			} else {
+				// Yield briefly between batches so UI fetches interleave smoothly.
+				DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+					self.indexUnindexedArticles()
+				}
 			}
 		}
 	}
@@ -618,13 +676,15 @@ final class ArticlesTable: DatabaseTable, Sendable {
 	// MARK: - Caches
 
 	@objc func handleLowMemory(_ notification: Notification) {
-		emptyCaches()
+		emptyCaches(checkpoint: false)
 	}
 
-	func emptyCaches() {
-		queue.runInDatabase { _ in
-			self.articlesCache.withLock { $0 = [String: Article]() }
+	func emptyCaches(checkpoint: Bool = false) {
+		queue.runInDatabase { database in
+			self.articlesCache.withLock { $0.removeAll() }
+			self.statusesTable.compactCache()
 			self.invalidateAuthorFeedIDs()
+			database.releaseMemory(checkpoint: checkpoint)
 		}
 	}
 
@@ -701,14 +761,14 @@ final class ArticlesTable: DatabaseTable, Sendable {
 		if feedIDs.isEmpty {
 			return
 		}
-		queue.runInDatabase { database in
+		queue.runInTransaction { database in
 			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(feedIDs.count))
 			let sql = "select articleID from articles where feedID not in \(placeholders);"
 			let parameters = Array(feedIDs) as [Any]
 			guard let resultSet = database.executeQuery(sql, withArgumentsIn: parameters) else {
 				return
 			}
-			let articleIDs = resultSet.mapToSet { $0.swiftString(forColumn: DatabaseKey.articleID) }
+			let articleIDs = resultSet.mapToSet { $0.swiftString(forColumnIndex: 0) }
 			if articleIDs.isEmpty {
 				return
 			}
@@ -753,30 +813,46 @@ nonisolated private extension ArticlesTable {
 
 	func articlesWithResultSet(_ resultSet: FMResultSet, _ database: FMDatabase) -> Set<Article> {
 		var articles = Set<Article>()
+		let columns = ArticleRowColumnIndices(resultSet: resultSet)
+		let decoder = JSONDecoder()
+		var authorsJSONCache = [String: Set<Author>]()
 
 		while resultSet.next() {
 
-			guard let articleID = resultSet.swiftString(forColumn: DatabaseKey.articleID) else {
+			guard columns.articleID >= 0, let articleID = resultSet.swiftString(forColumnIndex: columns.articleID) else {
 				assertionFailure("Expected articleID.")
 				continue
 			}
 
-			if let cachedArticle = articlesCache.withLock({ $0[articleID] }) {
+			if let cachedArticle = articlesCache.withLock({ $0.get(articleID) }) {
 				articles.insert(cachedArticle)
 				continue
 			}
 
 			// The resultSet is a result of a JOIN query with the statuses table,
 			// so we can get the statuses at the same time and avoid additional database lookups.
-			guard let status = statusesTable.statusWithRow(resultSet, articleID: articleID) else {
+			guard let status = statusesTable.statusWithRow(
+				resultSet,
+				articleID: articleID,
+				dateArrivedIndex: columns.dateArrived,
+				readIndex: columns.read,
+				starredIndex: columns.starred
+			) else {
 				assertionFailure("Expected status.")
 				continue
 			}
 
-			guard let article = Article(accountID: accountID, row: resultSet, status: status) else {
+			guard let article = Article(
+				accountID: accountID,
+				row: resultSet,
+				status: status,
+				columns: columns,
+				decoder: decoder,
+				authorsJSONCache: &authorsJSONCache
+			) else {
 				continue
 			}
-			articlesCache.withLock { $0[articleID] = article }
+			articlesCache.withLock { $0.insert(article) }
 			articles.insert(article)
 		}
 
@@ -916,10 +992,11 @@ nonisolated private extension ArticlesTable {
 		}
 		let parameters = feedIDs.map { $0 as AnyObject }
 		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(feedIDs.count))
-		var whereClause = "feedID in \(placeholders) and read=0"
 		if let limit = limit {
-			whereClause.append(" order by coalesce(datePublished, dateModified, dateArrived) desc limit \(limit)")
+			let idSQL = "select articles.articleID from articles natural join statuses where feedID in \(placeholders) and read=0 order by coalesce(datePublished, dateModified, dateArrived) desc limit \(limit);"
+			return fetchLimitedArticles(idSQL: idSQL, parameters: parameters, database: database)
 		}
+		let whereClause = "feedID in \(placeholders) and read=0"
 		return fetchArticlesWithWhereClause(database, whereClause: whereClause, parameters: parameters)
 	}
 
@@ -931,10 +1008,37 @@ nonisolated private extension ArticlesTable {
 		if articleIDs.isEmpty {
 			return Set<Article>()
 		}
-		let parameters = articleIDs.map { $0 as AnyObject }
-		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(articleIDs.count))
-		let whereClause = "articleID in \(placeholders)"
-		return fetchArticlesWithWhereClause(database, whereClause: whereClause, parameters: parameters)
+		var (result, missingIDs) = articlesCache.withLock { cache -> (Set<Article>, [String]) in
+			var hits = Set<Article>()
+			var misses = [String]()
+			for articleID in articleIDs {
+				if let cached = cache.get(articleID) {
+					hits.insert(cached)
+				} else {
+					misses.append(articleID)
+				}
+			}
+			return (hits, misses)
+		}
+		if missingIDs.isEmpty {
+			return result
+		}
+		for chunkStart in stride(from: 0, to: missingIDs.count, by: 500) {
+			let chunk = Array(missingIDs[chunkStart..<min(chunkStart + 500, missingIDs.count)])
+			let parameters = chunk.map { $0 as AnyObject }
+			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(chunk.count))
+			let whereClause = "articleID in \(placeholders)"
+			result.formUnion(fetchArticlesWithWhereClause(database, whereClause: whereClause, parameters: parameters))
+		}
+		return result
+	}
+
+	func fetchLimitedArticles(idSQL: String, parameters: [AnyObject], database: FMDatabase) -> Set<Article> {
+		guard let resultSet = database.executeQuery(idSQL, withArgumentsIn: parameters) else {
+			return Set<Article>()
+		}
+		let articleIDs = resultSet.mapToSet { $0.swiftString(forColumnIndex: 0) }
+		return fetchArticles(articleIDs: articleIDs, database)
 	}
 
 	func fetchArticlesSince(_ feedIDs: Set<String>, _ cutoffDate: Date, _ limit: Int?, _ database: FMDatabase) -> Set<Article> {
@@ -945,11 +1049,11 @@ nonisolated private extension ArticlesTable {
 			return Set<Article>()
 		}
 		let (sinceWhereClause, parameters) = sinceWhereClauseAndParameters(feedIDs, cutoffDate)
-		var whereClause = sinceWhereClause
 		if let limit = limit {
-			whereClause.append(" order by coalesce(datePublished, dateModified, dateArrived) desc limit \(limit)")
+			let idSQL = "select articles.articleID from articles natural join statuses where \(sinceWhereClause) order by coalesce(datePublished, dateModified, dateArrived) desc limit \(limit);"
+			return fetchLimitedArticles(idSQL: idSQL, parameters: parameters, database: database)
 		}
-		return fetchArticlesWithWhereClause(database, whereClause: whereClause, parameters: parameters)
+		return fetchArticlesWithWhereClause(database, whereClause: sinceWhereClause, parameters: parameters)
 	}
 
 	func fetchStarredArticles(_ feedIDs: Set<String>, _ limit: Int?, _ database: FMDatabase) -> Set<Article> {
@@ -959,12 +1063,13 @@ nonisolated private extension ArticlesTable {
 		}
 		let parameters = feedIDs.map { $0 as AnyObject }
 		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(feedIDs.count))
-		var whereClause = "feedID in \(placeholders) and starred=1"
 		if let limit = limit {
-			whereClause.append(" order by coalesce(datePublished, dateModified, dateArrived) desc limit \(limit)")
+			let idSQL = "select articles.articleID from articles natural join statuses where feedID in \(placeholders) and starred=1 order by coalesce(datePublished, dateModified, dateArrived) desc limit \(limit);"
+			return fetchLimitedArticles(idSQL: idSQL, parameters: parameters, database: database)
 		}
+		let whereClause = "feedID in \(placeholders) and starred=1"
 		return fetchArticlesWithWhereClause(database, whereClause: whereClause, parameters: parameters)
-		}
+	}
 
 	func fetchStarredArticlesCount(_ feedIDs: Set<String>, _ database: FMDatabase) -> Int {
 		// select count from articles natural join statuses where feedID in ('http://ranchero.com/xml/rss.xml') and starred=1;
@@ -1092,11 +1197,22 @@ nonisolated private extension ArticlesTable {
 	}
 
 	func findAndSaveUpdatedArticles(_ incomingArticles: Set<Article>, _ fetchedArticlesDictionary: [String: Article], _ database: FMDatabase) -> Set<Article>? { // 6
-		guard let updatedArticles = findUpdatedArticles(incomingArticles, fetchedArticlesDictionary) else {
-			return nil
+		var updatedArticles = Set<Article>()
+		var didInvalidateAuthors = false
+		for incomingArticle in incomingArticles {
+			guard let existingArticle = fetchedArticlesDictionary[incomingArticle.articleID],
+				  let changesDictionary = incomingArticle.changesFrom(existingArticle),
+				  !changesDictionary.isEmpty else {
+				continue
+			}
+			updatedArticles.insert(incomingArticle)
+			if !didInvalidateAuthors {
+				invalidateAuthorFeedIDs()
+				didInvalidateAuthors = true
+			}
+			updateRowsWithDictionary(changesDictionary, whereKey: DatabaseKey.articleID, matches: incomingArticle.articleID, database: database)
 		}
-		saveUpdatedArticles(Set(updatedArticles), fetchedArticlesDictionary, database)
-		return updatedArticles
+		return updatedArticles.isEmpty ? nil : updatedArticles
 	}
 
 	func saveUpdatedArticles(_ updatedArticles: Set<Article>, _ fetchedArticles: [String: Article], _ database: FMDatabase) {
@@ -1129,7 +1245,7 @@ nonisolated private extension ArticlesTable {
 		}
 		articlesCache.withLock { articlesCache in
 			for article in articles {
-				articlesCache[article.articleID] = article
+				articlesCache.insert(article)
 			}
 		}
 	}
@@ -1137,7 +1253,7 @@ nonisolated private extension ArticlesTable {
 	func removeArticleIDsFromCache(_ articleIDs: Set<String>) {
 		articlesCache.withLock { articlesCache in
 			for articleID in articleIDs {
-				articlesCache[articleID] = nil
+				articlesCache.remove(articleID)
 			}
 		}
 	}
