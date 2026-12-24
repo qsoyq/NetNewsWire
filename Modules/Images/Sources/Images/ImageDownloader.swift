@@ -55,6 +55,10 @@ public enum ImageCacheSettings {
 	private let now: @MainActor () -> Date
 	private let download: @MainActor (URLRequest) async throws -> DownloadResponse
 	private var imageCache = [String: CachedImage]()
+	private var imageCacheOrder = [String]()
+	private var imageCacheBytes = 0
+	private static let maxMemoryCacheEntries = 400
+	private static let maxMemoryCacheBytes = 12 * 1024 * 1024
 	private var urlsInProgress = Set<String>()
 	private var retryDates = [String: Date]()
 	private var generation = UUID()
@@ -86,10 +90,14 @@ public enum ImageCacheSettings {
 
 	@objc func handleAppDidGoToBackground(_ notification: Notification) {
 		imageCache.removeAll()
+		imageCacheOrder.removeAll()
+		imageCacheBytes = 0
 	}
 
 	@objc func handleLowMemory(_ notification: Notification) {
 		imageCache.removeAll()
+		imageCacheOrder.removeAll()
+		imageCacheBytes = 0
 	}
 
 	func isFresh(_ url: String) -> Bool {
@@ -104,6 +112,8 @@ public enum ImageCacheSettings {
 	public func clearCache() async throws {
 		generation = UUID()
 		imageCache.removeAll()
+		imageCacheOrder.removeAll()
+		imageCacheBytes = 0
 		retryDates.removeAll()
 		urlsInProgress.removeAll()
 		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -151,7 +161,19 @@ public enum ImageCacheSettings {
 
 private extension ImageDownloader {
 	func cacheImage(_ url: String, _ image: Data, date: Date) {
+		if let existing = imageCache[url] {
+			imageCacheBytes = max(0, imageCacheBytes - existing.data.count)
+		} else {
+			imageCacheOrder.append(url)
+		}
 		imageCache[url] = CachedImage(data: image, date: date)
+		imageCacheBytes += image.count
+		while (imageCacheOrder.count > Self.maxMemoryCacheEntries || imageCacheBytes > Self.maxMemoryCacheBytes) && !imageCacheOrder.isEmpty {
+			let oldestURL = imageCacheOrder.removeFirst()
+			if let removed = imageCache.removeValue(forKey: oldestURL) {
+				imageCacheBytes = max(0, imageCacheBytes - removed.data.count)
+			}
+		}
 		NotificationCenter.default.post(name: .imageDidBecomeAvailable, object: self, userInfo: ["url": url])
 	}
 

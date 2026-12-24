@@ -41,16 +41,32 @@ import RSDatabaseObjC
 			.appendingPathComponent("ImageMetadata.db").path
 		self.databasePath = databasePath
 		let queue = DatabaseQueue(databasePath: databasePath)
-		queue.runCreateStatements(Self.tableCreationStatements)
+		let statements = Self.tableCreationStatements
+		queue.runInDatabaseSync { database in
+			if database.userVersion() < 1 {
+				database.runCreateStatements(statements)
+				database.setUserVersion(1)
+			}
+		}
 		self.queue = queue
 
 		loadCachesFromDatabase()
 
+		NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryOrBackground(_:)), name: .lowMemory, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryOrBackground(_:)), name: .appDidGoToBackground, object: nil)
+
 		let cutoff = Date().timeIntervalSince1970 - TimeInterval(days: Self.failureRetentionDays)
-		queue.runInDatabase { database in
-			DownloadFailureTable.removeExpired(olderThan: cutoff, database: database)
-			database.vacuumIfNeeded()
+		Task.detached(priority: .utility) { [queue] in
+			try? await Task.sleep(for: .seconds(12))
+			queue.runInDatabase { database in
+				DownloadFailureTable.removeExpired(olderThan: cutoff, database: database)
+				database.vacuumIfNeeded()
+			}
 		}
+	}
+
+	@objc private func handleMemoryOrBackground(_ notification: Notification) {
+		queue.releaseMemory(checkpoint: notification.name == .appDidGoToBackground)
 	}
 
 	public func clearCache() async {

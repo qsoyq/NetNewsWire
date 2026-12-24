@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import CryptoKit
 import ActivityLog
 import RSCore
 import RSWeb
@@ -21,7 +22,7 @@ extension Notification.Name {
 	public let homePageURL: String?
 	public private(set) var iconImage: IconImage?
 	public private(set) var error: ImageDownloadError?
-	private var lastImageData: Data?
+	private var lastImageDigest: SHA256.Digest?
 	private var generation = UUID()
 
 	public init(faviconURL: String, homePageURL: String?, diskCache: BinaryDiskCache, queue: DispatchQueue) {
@@ -33,6 +34,9 @@ extension Notification.Name {
 
 	public func downloadFaviconIfNeeded() -> Bool {
 		let isFresh = Self.imageDownloader.isFresh(faviconURL)
+		if isFresh, iconImage != nil {
+			return false
+		}
 		if let data = Self.imageDownloader.image(for: faviconURL, activityOwner: .faviconDownloader,
 			activityKind: .downloadFavicon(faviconURL: faviconURL), activityDetail: homePageURL) {
 			decode(data)
@@ -44,7 +48,7 @@ extension Notification.Name {
 		generation = UUID()
 		NotificationCenter.default.removeObserver(self)
 		iconImage = nil
-		lastImageData = nil
+		lastImageDigest = nil
 	}
 
 	@objc private func imageDidBecomeAvailable(_ notification: Notification) {
@@ -56,10 +60,11 @@ extension Notification.Name {
 	}
 
 	private func decode(_ data: Data) {
-		guard data != lastImageData else {
+		let digest = SHA256.hash(data: data)
+		guard digest != lastImageDigest else {
 			return
 		}
-		lastImageData = data
+		lastImageDigest = digest
 		let currentGeneration = generation
 		RSImage.image(with: data) { image in
 			guard currentGeneration == self.generation, let image else {

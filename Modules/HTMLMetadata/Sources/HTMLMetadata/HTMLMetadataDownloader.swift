@@ -33,10 +33,19 @@ nonisolated public final class HTMLMetadataDownloader: Sendable {
 
 	@objc func handleAppDidGoToBackground(_ notification: Notification) {
 		cache.withLock { $0.removeAll() }
+		pruneExpiredAttemptDates()
 	}
 
 	@objc func handleLowMemory(_ notification: Notification) {
 		cache.withLock { $0.removeAll() }
+		pruneExpiredAttemptDates()
+	}
+
+	private func pruneExpiredAttemptDates() {
+		let cutoff = Date().bySubtracting(hours: Self.hoursBetweenAttempts)
+		attemptDates.withLock { dates in
+			dates = dates.filter { $0.value > cutoff }
+		}
 	}
 
 	/// Returns cached metadata synchronously, or kicks off a fetch and returns nil.
@@ -83,7 +92,12 @@ nonisolated private extension HTMLMetadataDownloader {
 	}
 
 	func cacheRecord(_ record: HTMLMetadataRecord) {
-		cache.withLock { $0[record.url] = record }
+		cache.withLock { store in
+			if store.count >= 500 {
+				store.removeAll(keepingCapacity: true)
+			}
+			store[record.url] = record
+		}
 	}
 
 	func downloadMetadataIfNeeded(_ url: String) {

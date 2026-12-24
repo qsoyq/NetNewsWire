@@ -52,19 +52,29 @@ public final actor HTMLMetadataDatabase {
 	private static let persistentFailureRetryDays = 11
 	private static let transientFailureRetryHours = 5
 
+	private static let maxMemoryCacheEntries = 500
+
 	private init(databasePath: String) {
 		self.databasePath = databasePath
 		let database = FMDatabase.openAndSetUpDatabase(path: databasePath)
-		database.runCreateStatements(Self.tableCreationStatements)
+		if database.userVersion() < 1 {
+			database.runCreateStatements(Self.tableCreationStatements)
+			database.setUserVersion(1)
+		}
 		self.database = database
 
 		NotificationCenter.default.addObserver(
 			self, selector: #selector(handleAppDidGoToBackground(_:)),
 			name: .appDidGoToBackground, object: nil
 		)
+		NotificationCenter.default.addObserver(
+			self, selector: #selector(handleLowMemory(_:)),
+			name: .lowMemory, object: nil
+		)
 
-		Task {
-			await performStartupMaintenance()
+		Task.detached(priority: .utility) { [weak self] in
+			try? await Task.sleep(for: .seconds(10))
+			await self?.performStartupMaintenance()
 		}
 	}
 
@@ -79,7 +89,13 @@ public final actor HTMLMetadataDatabase {
 
 	@objc nonisolated func handleAppDidGoToBackground(_ notification: Notification) {
 		Task {
-			await emptyCache()
+			await emptyCache(checkpoint: true)
+		}
+	}
+
+	@objc nonisolated func handleLowMemory(_ notification: Notification) {
+		Task {
+			await emptyCache(checkpoint: false)
 		}
 	}
 
@@ -94,8 +110,15 @@ public final actor HTMLMetadataDatabase {
 		}
 
 		let cached = CachedRecord(record: fetched.record, lastChecked: fetched.lastChecked, statusCode: fetched.statusCode)
-		cache[url] = cached
+		storeInMemoryCache(url: url, record: cached)
 		return cached
+	}
+
+	private func storeInMemoryCache(url: String, record: CachedRecord) {
+		if cache.count >= Self.maxMemoryCacheEntries {
+			cache.removeAll(keepingCapacity: true)
+		}
+		cache[url] = record
 	}
 
 	/// Returns a non-expired success record, or nil.
@@ -140,14 +163,14 @@ public final actor HTMLMetadataDatabase {
 	}
 
 	func save(_ record: HTMLMetadataRecord, statusCode: Int) {
-		cache[record.url] = CachedRecord(record: record, lastChecked: Date(), statusCode: statusCode)
+		storeInMemoryCache(url: record.url, record: CachedRecord(record: record, lastChecked: Date(), statusCode: statusCode))
 		HTMLMetadataTable.insertOrReplace(record: record, statusCode: statusCode, database: database)
 	}
 
 	/// Records a failure outcome. Accepts both 4xx and transient (statusCode 0).
 	func noteFailure(url: String, statusCode: Int) {
 		if cache[url]?.isFailure ?? true {
-			cache[url] = CachedRecord(record: nil, lastChecked: Date(), statusCode: statusCode)
+			storeInMemoryCache(url: url, record: CachedRecord(record: nil, lastChecked: Date(), statusCode: statusCode))
 		}
 		HTMLMetadataTable.noteFailure(url: url, statusCode: statusCode, database: database)
 	}
@@ -157,8 +180,9 @@ public final actor HTMLMetadataDatabase {
 		noteFailure(url: url, statusCode: 0)
 	}
 
-	func emptyCache() {
+	func emptyCache(checkpoint: Bool = false) {
 		cache.removeAll()
+		database.releaseMemory(checkpoint: checkpoint)
 	}
 
 	func removeExpiredEntries() {

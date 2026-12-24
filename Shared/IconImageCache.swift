@@ -22,9 +22,24 @@ import Images
 	private var smallIconImageCache = [SidebarItemIdentifier: IconImage]()
 	private var authorIconImageCache = [Author: IconImage]()
 
+	private static let maxFeedIconEntries = 500
+	private static let maxAuthorIconEntries = 300
+
 	init() {
 		NotificationCenter.default.addObserver(self, selector: #selector(handleLowMemory(_:)), name: .lowMemory, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(handleAppDidGoToBackground(_:)), name: .appDidGoToBackground, object: nil)
 		NotificationCenter.default.addObserver(self, selector: #selector(feedSettingDidChange(_:)), name: .feedSettingDidChange, object: nil)
+	}
+
+	@objc private func handleAppDidGoToBackground(_ notification: Notification) {
+		// Author avatars are per-article and can grow large; feed icons stay warm across normal backgrounding (#5376).
+		authorIconImageCache.removeAll()
+		if feedIconImageCache.count > Self.maxFeedIconEntries {
+			feedIconImageCache.removeAll()
+		}
+		if faviconImageCache.count > Self.maxFeedIconEntries {
+			faviconImageCache.removeAll()
+		}
 	}
 
 	@objc private func feedSettingDidChange(_ notification: Notification) {
@@ -152,6 +167,9 @@ private extension IconImageCache {
 		// keep the last known icons across the downloaders’ low-memory and background flushes.
 		// <https://github.com/Ranchero-Software/NetNewsWire/issues/5376>
 		if let iconImage = FeedIconDownloader.shared.cachedIcon(for: feed) {
+			if feedIconImageCache.count >= Self.maxFeedIconEntries {
+				feedIconImageCache.removeAll(keepingCapacity: true)
+			}
 			feedIconImageCache[feedID] = iconImage
 			return iconImage
 		}
@@ -159,6 +177,9 @@ private extension IconImageCache {
 			return iconImage
 		}
 		if let faviconImage = FaviconDownloader.shared.cachedFaviconAsIcon(for: feed) {
+			if faviconImageCache.count >= Self.maxFeedIconEntries {
+				faviconImageCache.removeAll(keepingCapacity: true)
+			}
 			faviconImageCache[feedID] = faviconImage
 			return faviconImage
 		}
@@ -188,6 +209,9 @@ private extension IconImageCache {
 
 	func imageForAuthor(_ author: Author) -> IconImage? {
 		if let iconImage = AuthorAvatarDownloader.shared.cachedImage(for: author) {
+			if authorIconImageCache.count >= Self.maxAuthorIconEntries {
+				authorIconImageCache.removeAll(keepingCapacity: true)
+			}
 			authorIconImageCache[author] = iconImage
 			return iconImage
 		}

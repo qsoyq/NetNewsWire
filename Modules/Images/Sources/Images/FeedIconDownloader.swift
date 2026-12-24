@@ -40,24 +40,31 @@ extension Notification.Name {
 
 	@objc func handleLowMemory(_ notification: Notification) {
 		cache.removeAll()
+		cachedURLs.removeAll()
 	}
 
 	@objc func handleAppDidGoToBackground(_ notification: Notification) {
 		cache.removeAll()
+		cachedURLs.removeAll()
 	}
 
 	public func icon(for feed: Feed) -> IconImage? {
-		let metadata = [feed.url, feed.homePageURL ?? "", feed.iconURL ?? "", feed.faviconURL ?? ""]
-		let currentGeneration = generation
-		if let url = cachedURLs[feed], !imageDownloader.isFresh(url) {
-			cache[feed] = nil
-		}
-		@MainActor func isCurrentMetadata() -> Bool {
-			currentGeneration == generation && metadata == [feed.url, feed.homePageURL ?? "", feed.iconURL ?? "", feed.faviconURL ?? ""]
+		// Fast path: fresh in-memory cache hit without allocating metadata arrays.
+		if let cachedImage = cache[feed] {
+			if let url = cachedURLs[feed] {
+				if imageDownloader.isFresh(url) {
+					return cachedImage
+				}
+				cache[feed] = nil
+			} else {
+				return cachedImage
+			}
 		}
 
-		if let cachedImage = cache[feed] {
-			return cachedImage
+		let metadata = [feed.url, feed.homePageURL ?? "", feed.iconURL ?? "", feed.faviconURL ?? ""]
+		let currentGeneration = generation
+		@MainActor func isCurrentMetadata() -> Bool {
+			currentGeneration == generation && metadata == [feed.url, feed.homePageURL ?? "", feed.iconURL ?? "", feed.faviconURL ?? ""]
 		}
 
 		if Self.shouldSkipDownloadingFeedIcon(feed: feed) {
@@ -195,10 +202,15 @@ extension Notification.Name {
 		}
 	}
 
-	/// Returns the in-memory icon for `feed` without triggering a download.
+	/// Returns the in-memory icon for `feed`, refreshing in background only when expired.
 	public func cachedIcon(for feed: Feed) -> IconImage? {
-		_ = icon(for: feed)
-		return cache[feed]
+		if let cachedImage = cache[feed] {
+			if let url = cachedURLs[feed], !imageDownloader.isFresh(url) {
+				_ = icon(for: feed)
+			}
+			return cachedImage
+		}
+		return icon(for: feed)
 	}
 
 	public func clearCache() {

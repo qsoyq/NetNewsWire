@@ -76,13 +76,17 @@ extension Notification.Name {
 	// MARK: - API
 
 	@objc func handleLowMemory(_ notification: Notification) {
+		for downloader in singleFaviconDownloaderCache.values { downloader.invalidate() }
 		cache.removeAll()
 		singleFaviconDownloaderCache.removeAll()
+		remainingFaviconURLs.removeAll()
 	}
 
 	@objc func handleAppDidGoToBackground(_ notification: Notification) {
+		for downloader in singleFaviconDownloaderCache.values { downloader.invalidate() }
 		cache.removeAll()
 		singleFaviconDownloaderCache.removeAll()
+		remainingFaviconURLs.removeAll()
 	}
 
 	public func favicon(for feed: Feed) -> IconImage? {
@@ -111,11 +115,10 @@ extension Notification.Name {
 	}
 
 	public func faviconAsIcon(for feed: Feed) -> IconImage? {
-
-		if let faviconURL = cachedFaviconURL(for: feed) {
-			_ = singleFaviconDownloaderCache[faviconURL]?.downloadFaviconIfNeeded()
-		}
 		if let image = cache[feed] {
+			if let faviconURL = cachedFaviconURL(for: feed), !SingleFaviconDownloader.imageDownloader.isFresh(faviconURL) {
+				_ = singleFaviconDownloaderCache[faviconURL]?.downloadFaviconIfNeeded()
+			}
 			return image
 		}
 
@@ -127,18 +130,24 @@ extension Notification.Name {
 		return nil
 	}
 
-	/// Returns the in-memory favicon for `feed` without triggering a download.
+	/// Returns the in-memory favicon for `feed`, revalidating in background only if stale.
 	public func cachedFaviconAsIcon(for feed: Feed) -> IconImage? {
-		if let faviconURL = cachedFaviconURL(for: feed) {
-			_ = singleFaviconDownloaderCache[faviconURL]?.downloadFaviconIfNeeded()
-		}
 		if let image = cache[feed] {
+			if let faviconURL = cachedFaviconURL(for: feed), !SingleFaviconDownloader.imageDownloader.isFresh(faviconURL) {
+				_ = singleFaviconDownloaderCache[faviconURL]?.downloadFaviconIfNeeded()
+			}
 			return image
 		}
 		guard let faviconURL = cachedFaviconURL(for: feed) else {
 			return nil
 		}
-		guard let iconImage = singleFaviconDownloaderCache[faviconURL]?.iconImage else {
+		guard let downloader = singleFaviconDownloaderCache[faviconURL] else {
+			return nil
+		}
+		if !SingleFaviconDownloader.imageDownloader.isFresh(faviconURL) {
+			_ = downloader.downloadFaviconIfNeeded()
+		}
+		guard let iconImage = downloader.iconImage else {
 			return nil
 		}
 		cache[feed] = iconImage
@@ -203,7 +212,12 @@ extension Notification.Name {
 			ImageMetadataDatabase.shared.clearFailure(url: singleFaviconDownloader.faviconURL)
 		}
 
-		cache.removeAll()
+		// Invalidate only feeds matching this favicon URL instead of nuking every cached favicon.
+		let loadedURL = singleFaviconDownloader.faviconURL
+		let matchingFeeds = cache.keys.filter { cachedFaviconURL(for: $0) == loadedURL }
+		for feed in matchingFeeds {
+			cache[feed] = nil
+		}
 		guard let homePageURL = singleFaviconDownloader.homePageURL else {
 			if singleFaviconDownloader.iconImage != nil {
 				postFaviconDidBecomeAvailableNotification(singleFaviconDownloader.faviconURL)

@@ -69,8 +69,10 @@ extension Notification.Name {
 		guard let avatarURL = author.avatarURL else {
 			return nil
 		}
-		_ = image(for: author)
-		return cache[avatarURL]
+		if let cachedImage = cache[avatarURL], imageDownloader.isFresh(avatarURL) {
+			return cachedImage
+		}
+		return image(for: author)
 	}
 
 	@objc func imageDidBecomeAvailable(_ note: Notification) {
