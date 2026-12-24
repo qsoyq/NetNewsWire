@@ -2,12 +2,26 @@ import Foundation
 @preconcurrency import WebKit
 
 @MainActor final class ArticleTranslationController: NSObject, WKScriptMessageHandler {
-	static let contentWorld = WKContentWorld.world(name: "NetNewsWireTranslation")
-	static var userScript: WKUserScript? {
-		guard let url = Bundle.main.url(forResource: "translation", withExtension: "js"),
-			let source = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-		return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: contentWorld)
+	private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+		private weak var target: (any WKScriptMessageHandler)?
+
+		init(_ target: any WKScriptMessageHandler) {
+			self.target = target
+		}
+
+		func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+			target?.userContentController(userContentController, didReceive: message)
+		}
 	}
+
+	static let contentWorld = WKContentWorld.world(name: "NetNewsWireTranslation")
+	static let userScript: WKUserScript? = {
+		guard let url = Bundle.main.url(forResource: "translation", withExtension: "js"),
+			let source = try? String(contentsOf: url, encoding: .utf8) else {
+			return nil
+		}
+		return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: contentWorld)
+	}()
 
 	private weak var webView: WKWebView?
 	private var documentID = UUID().uuidString
@@ -51,7 +65,7 @@ import Foundation
 			self.webView?.configuration.userContentController.removeScriptMessageHandler(forName: "articleTranslation", contentWorld: Self.contentWorld)
 			self.webView = webView
 			webView.configuration.userContentController.removeScriptMessageHandler(forName: "articleTranslation", contentWorld: Self.contentWorld)
-			webView.configuration.userContentController.add(self, contentWorld: Self.contentWorld, name: "articleTranslation")
+			webView.configuration.userContentController.add(WeakScriptMessageHandler(self), contentWorld: Self.contentWorld, name: "articleTranslation")
 		}
 		let id = documentID
 		let preferences = ArticleTranslationSettings.preferences

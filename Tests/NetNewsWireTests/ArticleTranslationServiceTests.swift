@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import os
 @testable import NetNewsWire
 
 final class ArticleTranslationServiceTests: XCTestCase {
@@ -221,6 +222,40 @@ final class ArticleTranslationServiceTests: XCTestCase {
 			XCTFail("Cleared operation should cancel")
 		} catch is CancellationError { }
 		XCTAssertEqual(fixture.requestCount, 0)
+	}
+
+	func testFileBackedCachePersistsWithoutWritingUserDefaultsAndReleasesMemory() async throws {
+		let fixture = TranslationFixture()
+		defer { fixture.cleanUp() }
+		let tempFile = FileManager.default.temporaryDirectory
+			.appendingPathComponent("ArticleTranslationCache-\(UUID().uuidString).json")
+		defer { try? FileManager.default.removeItem(at: tempFile) }
+
+		let defaultsChangeCount = OSAllocatedUnfairLock(initialState: 0)
+		let observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: fixture.defaults, queue: nil) { _ in
+			defaultsChangeCount.withLock { $0 += 1 }
+		}
+		defer { NotificationCenter.default.removeObserver(observer) }
+
+		let config = URLSessionConfiguration.ephemeral
+		config.protocolClasses = [TranslationTestProtocol.self]
+		let service = ArticleTranslationService(session: URLSession(configuration: config), defaults: fixture.defaults, cacheFileURL: tempFile)
+
+		let segments = [ArticleTranslationSegment(id: "0", text: "Hello file-backed cache")]
+		try await service.translate(segments, articleID: "file-article", configuration: fixture.configuration()) { _, _, _ in }
+		await service.flushPersistedCache()
+
+		// Zero UserDefaults mutations occurred during translation persistence.
+		XCTAssertEqual(defaultsChangeCount.withLock { $0 }, 0)
+		XCTAssertNil(fixture.defaults.data(forKey: "ArticleTranslationFragmentCache"))
+		XCTAssertTrue(FileManager.default.fileExists(atPath: tempFile.path))
+
+		// Release memory and confirm lazy reload from disk serves the cached translation with zero network requests.
+		await service.releaseMemory()
+		let countBeforeReload = fixture.requestCount
+		let reloaded = try await service.cachedTranslations(for: segments, articleID: "file-article", configuration: fixture.configuration())
+		XCTAssertEqual(reloaded, [ArticleTranslationSegment(id: "0", text: "译:Hello file-backed cache")])
+		XCTAssertEqual(fixture.requestCount, countBeforeReload)
 	}
 }
 

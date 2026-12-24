@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import RSCore
 
 struct ArticleTranslationSegment: Codable, Equatable, Sendable {
 	let id: String
@@ -177,24 +178,89 @@ actor ArticleTranslationService {
 	private var concurrencyLimit = 4
 	private var cacheGeneration = UUID()
 	private let defaults: UserDefaults
-	static let shared = ArticleTranslationService()
+	private let cacheFileURL: URL?
+	private var cacheLoadedFromDisk = false
+	private var cacheDirty = false
+	private var persistTask: Task<Void, Never>?
+	private static let maxCacheEntries = 512
+	private static let maxCacheBytes = 4 * 1024 * 1024
+	static let shared: ArticleTranslationService = {
+		let service = ArticleTranslationService(cacheFileURL: defaultCacheFileURL())
+		NotificationCenter.default.addObserver(forName: .lowMemory, object: nil, queue: nil) { _ in
+			Task { await service.releaseMemory() }
+		}
+		NotificationCenter.default.addObserver(forName: .appDidGoToBackground, object: nil, queue: nil) { _ in
+			Task { await service.releaseMemory() }
+		}
+		return service
+	}()
 	private static let persistedCacheKey = "ArticleTranslationFragmentCache"
 	private var cache = [String: String]()
 	private var cacheOrder = [String]()
+	private var cacheBytes = 0
 	private let session: URLSession
 
-	init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard) {
+	static func defaultCacheFileURL() -> URL {
+		let baseDir = (try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+			?? FileManager.default.temporaryDirectory
+		return baseDir.appendingPathComponent("ArticleTranslationCache.json")
+	}
+
+	init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard, cacheFileURL: URL? = nil) {
 		self.session = session
 		self.defaults = defaults
-		if let data = defaults.data(forKey: Self.persistedCacheKey),
-			let saved = try? JSONDecoder().decode([String: String].self, from: data) {
-			cache = saved
-			cacheOrder = Array(saved.keys)
+		self.cacheFileURL = cacheFileURL
+		let initial = Self.loadInitialEntries(fileURL: cacheFileURL, defaults: defaults)
+		var initialCache = [String: String]()
+		var initialOrder = [String]()
+		var initialBytes = 0
+		for (key, value) in initial {
+			if initialCache[key] == nil {
+				initialOrder.append(key)
+			}
+			initialCache[key] = value
+			initialBytes += key.utf8.count + value.utf8.count
 		}
+		while (initialOrder.count > Self.maxCacheEntries || initialBytes > Self.maxCacheBytes) && !initialOrder.isEmpty {
+			let evictedKey = initialOrder.removeFirst()
+			if let evictedValue = initialCache.removeValue(forKey: evictedKey) {
+				initialBytes = max(0, initialBytes - (evictedKey.utf8.count + evictedValue.utf8.count))
+			}
+		}
+		self.cache = initialCache
+		self.cacheOrder = initialOrder
+		self.cacheBytes = initialBytes
+		self.cacheLoadedFromDisk = true
+	}
+
+	private static func loadInitialEntries(fileURL: URL?, defaults: UserDefaults) -> [String: String] {
+		if let fileURL {
+			if let data = try? Data(contentsOf: fileURL),
+			   let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+				return saved
+			}
+			// One-time migration from legacy UserDefaults storage to Caches file.
+			if let legacyData = defaults.data(forKey: persistedCacheKey) {
+				defaults.removeObject(forKey: persistedCacheKey)
+				if let saved = try? JSONDecoder().decode([String: String].self, from: legacyData) {
+					try? legacyData.write(to: fileURL, options: .atomic)
+					return saved
+				}
+			}
+			return [:]
+		}
+		if let data = defaults.data(forKey: persistedCacheKey),
+		   let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+			return saved
+		}
+		return [:]
 	}
 
 	func clearCache() {
 		cacheGeneration = UUID()
+		persistTask?.cancel()
+		persistTask = nil
+		cacheDirty = false
 		for task in batches.values { task.cancel() }
 		for request in requests.values {
 			for consumer in request.consumers.values { consumer.resume(throwing: CancellationError()) }
@@ -203,7 +269,79 @@ actor ArticleTranslationService {
 		pendingKeys.removeAll()
 		cache.removeAll()
 		cacheOrder.removeAll()
-		defaults.removeObject(forKey: Self.persistedCacheKey)
+		cacheBytes = 0
+		cacheLoadedFromDisk = true
+		if let cacheFileURL {
+			try? FileManager.default.removeItem(at: cacheFileURL)
+		} else {
+			defaults.removeObject(forKey: Self.persistedCacheKey)
+		}
+	}
+
+	/// Persists any pending changes and frees in-memory cache (reloaded lazily on next access).
+	func releaseMemory() {
+		guard cacheFileURL != nil else {
+			return
+		}
+		if cacheDirty {
+			flushPersistedCacheNow()
+		}
+		persistTask?.cancel()
+		persistTask = nil
+		cache.removeAll()
+		cacheOrder.removeAll()
+		cacheBytes = 0
+		cacheLoadedFromDisk = false
+	}
+
+	func flushPersistedCache() async {
+		persistTask?.cancel()
+		persistTask = nil
+		guard let cacheFileURL, cacheDirty else {
+			return
+		}
+		cacheDirty = false
+		let snapshot = cache
+		await Task.detached(priority: .utility) {
+			if let data = try? JSONEncoder().encode(snapshot) {
+				try? data.write(to: cacheFileURL, options: .atomic)
+			}
+		}.value
+	}
+
+	private func ensureCacheLoaded() {
+		guard !cacheLoadedFromDisk else {
+			return
+		}
+		cacheLoadedFromDisk = true
+		if let cacheFileURL {
+			loadCacheFromFileOrMigrateDefaults(fileURL: cacheFileURL)
+		}
+	}
+
+	private func loadCacheFromFileOrMigrateDefaults(fileURL: URL) {
+		if let data = try? Data(contentsOf: fileURL),
+		   let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+			populateCache(from: saved)
+			return
+		}
+		// One-time migration from legacy UserDefaults storage to Caches file.
+		if let legacyData = defaults.data(forKey: Self.persistedCacheKey) {
+			defaults.removeObject(forKey: Self.persistedCacheKey)
+			if let saved = try? JSONDecoder().decode([String: String].self, from: legacyData) {
+				populateCache(from: saved)
+				try? legacyData.write(to: fileURL, options: .atomic)
+			}
+		}
+	}
+
+	private func populateCache(from saved: [String: String]) {
+		cache.removeAll()
+		cacheOrder.removeAll()
+		cacheBytes = 0
+		for (key, value) in saved {
+			store(value, for: key)
+		}
 	}
 
 	/// Split by Swift characters so a long paragraph never truncates or splits an emoji.
@@ -230,6 +368,7 @@ actor ArticleTranslationService {
 		guard !originals.isEmpty else {
 			throw ArticleTranslationError.noText
 		}
+		ensureCacheLoaded()
 		try Task.checkCancellation()
 		let generation = cacheGeneration
 		concurrencyLimit = min(8, max(1, maxConcurrentRequests))
@@ -297,6 +436,7 @@ actor ArticleTranslationService {
 		configuration: ArticleTranslationConfiguration) throws -> [ArticleTranslationSegment]? {
 		try Task.checkCancellation()
 		guard !originals.isEmpty else { return nil }
+		ensureCacheLoaded()
 		if let key = try articleCacheKey(for: originals, articleID: articleID, configuration: configuration),
 			let encoded = cache[key], let data = encoded.data(using: .utf8),
 			let saved = try? JSONDecoder().decode([String: String].self, from: data),
@@ -433,15 +573,53 @@ actor ArticleTranslationService {
 	}
 
 	private func store(_ value: String, for key: String) {
-		if cache[key] == nil { cacheOrder.append(key) }
+		ensureCacheLoaded()
+		if let existing = cache[key] {
+			cacheBytes -= key.utf8.count + existing.utf8.count
+		} else {
+			cacheOrder.append(key)
+		}
 		cache[key] = value
-		while cacheOrder.count > 512 { cache.removeValue(forKey: cacheOrder.removeFirst()) }
+		cacheBytes += key.utf8.count + value.utf8.count
+		while (cacheOrder.count > Self.maxCacheEntries || cacheBytes > Self.maxCacheBytes) && !cacheOrder.isEmpty {
+			let evictedKey = cacheOrder.removeFirst()
+			if let evictedValue = cache.removeValue(forKey: evictedKey) {
+				cacheBytes = max(0, cacheBytes - (evictedKey.utf8.count + evictedValue.utf8.count))
+			}
+		}
+		cacheDirty = true
 	}
 
 	private func persistCache() {
-
-		if let data = try? JSONEncoder().encode(cache) {
+		if cacheFileURL != nil {
+			guard cacheDirty else {
+				return
+			}
+			persistTask?.cancel()
+			persistTask = Task {
+				do {
+					try await Task.sleep(for: .milliseconds(500))
+				} catch {
+					return
+				}
+				self.flushPersistedCacheNow()
+			}
+		} else if let data = try? JSONEncoder().encode(cache) {
+			cacheDirty = false
 			defaults.set(data, forKey: Self.persistedCacheKey)
+		}
+	}
+
+	private func flushPersistedCacheNow() {
+		guard let cacheFileURL, cacheDirty else {
+			return
+		}
+		cacheDirty = false
+		let snapshot = cache
+		Task.detached(priority: .utility) {
+			if let data = try? JSONEncoder().encode(snapshot) {
+				try? data.write(to: cacheFileURL, options: .atomic)
+			}
 		}
 	}
 
