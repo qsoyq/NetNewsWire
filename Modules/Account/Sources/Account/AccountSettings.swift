@@ -23,6 +23,7 @@ import RSWeb
 		case endpointURL
 		case externalID
 		case imported
+		case legacyFallbackChecked
 	}
 
 	private static let lastModifiedKey = "lastModified"
@@ -37,6 +38,15 @@ import RSWeb
 		}
 		set {
 			UserDefaults.standard.set(newValue, forKey: defaultsKey(.imported))
+		}
+	}
+
+	private var legacyFallbackChecked: Bool {
+		get {
+			UserDefaults.standard.bool(forKey: defaultsKey(.legacyFallbackChecked))
+		}
+		set {
+			UserDefaults.standard.set(newValue, forKey: defaultsKey(.legacyFallbackChecked))
 		}
 	}
 
@@ -152,11 +162,14 @@ import RSWeb
 			self.plistImported = true
 		}
 
-		if self.username == nil || self.endpointURL == nil {
-			readMissingSettingsFromPlist(accountID: accountID, dataFolder: dataFolder)
-		}
-		if self.username == nil || self.endpointURL == nil {
-			readMissingSettingsFromDatabase()
+		if !self.legacyFallbackChecked {
+			if self.username == nil || self.endpointURL == nil {
+				readMissingSettingsFromPlist(accountID: accountID, dataFolder: dataFolder)
+			}
+			if self.username == nil || self.endpointURL == nil {
+				readMissingSettingsFromDatabase()
+			}
+			self.legacyFallbackChecked = true
 		}
 	}
 

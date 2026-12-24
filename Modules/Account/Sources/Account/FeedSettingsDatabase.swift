@@ -65,12 +65,32 @@ final class FeedSettingsDatabase: Sendable {
 		self.serialDispatchQueue = DispatchQueue(label: "FeedSettingsDatabase")
 		self.database = FMDatabase.openAndSetUpDatabase(path: databasePath)
 		serialDispatchQueue.sync { [database] in
-			database.runCreateStatements(Self.tableCreationStatements)
-			if !database.columnExists("lastResponseCode", inTableWithName: "feedSettings") {
-				database.executeStatements("ALTER TABLE feedSettings ADD COLUMN lastResponseCode INTEGER;")
+			var version = 0
+			if let rs = database.executeQuery("PRAGMA user_version;", withArgumentsIn: nil) {
+				if rs.next() {
+					version = Int(rs.int(forColumnIndex: 0))
+				}
+				rs.close()
+			}
+			if version < 1 {
+				database.runCreateStatements(Self.tableCreationStatements)
+				if !database.columnExists("lastResponseCode", inTableWithName: "feedSettings") {
+					database.executeStatements("ALTER TABLE feedSettings ADD COLUMN lastResponseCode INTEGER;")
+				}
+				database.executeStatements("PRAGMA user_version = 1;")
 			}
 		}
-		vacuumIfNeeded()
+		if !Platform.isRunningUnitTests {
+			DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0) { [weak self] in
+				self?.vacuumIfNeeded()
+			}
+		}
+	}
+
+	func releaseMemory(checkpoint: Bool = false) {
+		serialDispatchQueue.async {
+			self.database.releaseMemory(checkpoint: checkpoint)
+		}
 	}
 
 	func vacuum() async {

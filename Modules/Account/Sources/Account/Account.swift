@@ -347,8 +347,22 @@ public enum FetchType {
 		feedSettingsDatabase.deleteSettingsForFeedsNotIn(flattenedFeedURLs)
 
 		DispatchQueue.main.async {
-			self.database.cleanupDatabaseAtStartup(subscribedToFeedIDs: self.flattenedFeedsIDs)
 			self._fetchAllUnreadCounts()
+		}
+
+		if Platform.isRunningUnitTests {
+			DispatchQueue.main.async {
+				self.database.cleanupDatabaseAtStartup(subscribedToFeedIDs: self.flattenedFeedsIDs)
+			}
+		} else {
+			// Run startup database pruning after initial unread counts, timeline load, and
+			// notification navigation so cleanup never head-of-line blocks launch queries.
+			DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+				guard let self, !self.isDeleted else {
+					return
+				}
+				self.database.cleanupDatabaseAtStartup(subscribedToFeedIDs: self.flattenedFeedsIDs)
+			}
 		}
 
 		delegate.account = self
@@ -609,6 +623,47 @@ public enum FetchType {
 	}
 
 	func addOPMLItems(_ items: [OPMLItem], isManualImport: Bool) {
+		if !isManualImport {
+			var foldersByName = [String: Folder]()
+			if let existingFolders = folders {
+				for folder in existingFolders {
+					if let name = folder.name {
+						foldersByName[name] = folder
+					}
+				}
+			}
+
+			for item in items {
+				if let feedSpecifier = item.feedSpecifier {
+					topLevelFeeds.insert(newFeed(with: feedSpecifier, isManualImport: false))
+				} else if let title = item.titleFromAttributes, !title.isEmpty {
+					let folder: Folder
+					if let existing = foldersByName[title] {
+						folder = existing
+					} else {
+						let created = Folder(account: self, name: title)
+						if folders == nil {
+							folders = Set<Folder>()
+						}
+						folders?.insert(created)
+						foldersByName[title] = created
+						folder = created
+					}
+					folder.externalID = item.attributes?["nnw_externalID"]
+					if let itemChildren = item.children {
+						for itemChild in itemChildren {
+							if let feedSpecifier = itemChild.feedSpecifier {
+								folder.topLevelFeeds.insert(newFeed(with: feedSpecifier, isManualImport: false))
+							}
+						}
+					}
+				}
+			}
+			flattenedFeedsNeedUpdate = true
+			feedDictionariesNeedUpdate = true
+			return
+		}
+
 		for item in items {
 			if let feedSpecifier = item.feedSpecifier {
 				addFeedToTreeAtTopLevel(newFeed(with: feedSpecifier, isManualImport: isManualImport))
@@ -1178,6 +1233,7 @@ public enum FetchType {
 	/// Empty caches that can reasonably be emptied. Call when the app goes in the background, for instance.
 	func emptyCaches() {
 		database.emptyCaches()
+		feedSettingsDatabase.releaseMemory(checkpoint: true)
 	}
 
 	// MARK: - Container

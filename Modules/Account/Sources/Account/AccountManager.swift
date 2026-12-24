@@ -156,7 +156,9 @@ import ActivityLog
 
 		NotificationCenter.default.addObserver(self, selector: #selector(handleUbiquitousKeyValueStoreDidChangeExternally(_:)), name: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: NSUbiquitousKeyValueStore.default)
 		if Platform.deviceHasiCloudAccount {
-			NSUbiquitousKeyValueStore.default.synchronize()
+			DispatchQueue.global(qos: .utility).async {
+				NSUbiquitousKeyValueStore.default.synchronize()
+			}
 		}
 
 		migrateSyncArticleContentForUnreadArticlesSetting(hasiCloudAccount: hasiCloudAccount)
@@ -432,16 +434,23 @@ import ActivityLog
 	public func fetchArticlesAsync(_ fetchType: FetchType) async -> Set<Article> {
 		precondition(Thread.isMainThread)
 
-		guard activeAccounts.count > 0 else {
+		let accounts = activeAccounts
+		guard !accounts.isEmpty else {
 			return Set<Article>()
 		}
-
-		var allFetchedArticles = Set<Article>()
-		for account in activeAccounts {
-			let articles = await account.fetchArticlesAsync(fetchType)
-			allFetchedArticles.formUnion(articles)
+		if accounts.count == 1, let singleAccount = accounts.first {
+			return await singleAccount.fetchArticlesAsync(fetchType)
 		}
 
+		let tasks = accounts.map { account in
+			Task { @MainActor in
+				await account.fetchArticlesAsync(fetchType)
+			}
+		}
+		var allFetchedArticles = Set<Article>()
+		for task in tasks {
+			allFetchedArticles.formUnion(await task.value)
+		}
 		return allFetchedArticles
 	}
 
@@ -454,6 +463,18 @@ import ActivityLog
 		}
 
 		let articles = account.fetchArticles(.articleIDs(Set([articleID])))
+		return articles.first
+	}
+
+	/// Fetch a single article asynchronously by accountID and articleID.
+	public func fetchArticleAsync(accountID: String, articleID: String) async -> Article? {
+		precondition(Thread.isMainThread)
+
+		guard let account = existingAccount(accountID: accountID) else {
+			return nil
+		}
+
+		let articles = await account.fetchArticlesAsync(.articleIDs(Set([articleID])))
 		return articles.first
 	}
 
@@ -470,29 +491,56 @@ import ActivityLog
 
 	public func fetchCountForStarredArticlesAsync() async -> Int {
 		precondition(Thread.isMainThread)
-		var count = 0
-		for account in activeAccounts {
-			count += await account.fetchCountForStarredArticlesAsync()
+		let accounts = activeAccounts
+		if accounts.count <= 1 {
+			return await accounts.first?.fetchCountForStarredArticlesAsync() ?? 0
 		}
-		return count
+		let tasks = accounts.map { account in
+			Task { @MainActor in
+				await account.fetchCountForStarredArticlesAsync()
+			}
+		}
+		var total = 0
+		for task in tasks {
+			total += await task.value
+		}
+		return total
 	}
 
 	public func fetchCountForTodayArticlesAsync() async -> Int {
 		precondition(Thread.isMainThread)
-		var count = 0
-		for account in activeAccounts {
-			count += await account.fetchCountForTodayArticlesAsync()
+		let accounts = activeAccounts
+		if accounts.count <= 1 {
+			return await accounts.first?.fetchCountForTodayArticlesAsync() ?? 0
 		}
-		return count
+		let tasks = accounts.map { account in
+			Task { @MainActor in
+				await account.fetchCountForTodayArticlesAsync()
+			}
+		}
+		var total = 0
+		for task in tasks {
+			total += await task.value
+		}
+		return total
 	}
 
 	public func fetchUnreadCountForTodayAsync() async -> Int {
 		precondition(Thread.isMainThread)
-		var count = 0
-		for account in activeAccounts {
-			count += await account.fetchUnreadCountForTodayAsync()
+		let accounts = activeAccounts
+		if accounts.count <= 1 {
+			return await accounts.first?.fetchUnreadCountForTodayAsync() ?? 0
 		}
-		return count
+		let tasks = accounts.map { account in
+			Task { @MainActor in
+				await account.fetchUnreadCountForTodayAsync()
+			}
+		}
+		var total = 0
+		for task in tasks {
+			total += await task.value
+		}
+		return total
 	}
 
 	// MARK: - Vacuum
@@ -505,10 +553,14 @@ import ActivityLog
 
 	// MARK: - Caches
 
-	/// Empty caches that can reasonably be emptied — when the app moves to the background, for instance.
+	/// Empty caches that can reasonably be emptied — when the app moves to the background, for instance.
 	public func emptyCaches() {
 		for account in accounts {
 			account.emptyCaches()
+		}
+		let errorLogDatabase = self.errorLogDatabase
+		Task.detached(priority: .utility) {
+			await errorLogDatabase.releaseMemory(checkpoint: true)
 		}
 	}
 

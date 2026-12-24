@@ -1090,19 +1090,11 @@ private extension ReaderAPIAccountDelegate {
 
 		// Set up some structures to make syncing easier
 		let folderDict = externalIDToFolderDictionary(with: account.folders)
-		let taggingsDict = subscriptions.reduce([String: [ReaderAPISubscription]]()) { (dict, subscription) in
-			var taggedFeeds = dict
-
+		var taggingsDict = [String: [ReaderAPISubscription]]()
+		for subscription in subscriptions {
 			for category in subscription.categories {
-				if var taggedFeed = taggedFeeds[category.categoryId] {
-					taggedFeed.append(subscription)
-					taggedFeeds[category.categoryId] = taggedFeed
-				} else {
-					taggedFeeds[category.categoryId] = [subscription]
-				}
+				taggingsDict[category.categoryId, default: []].append(subscription)
 			}
-
-			return taggedFeeds
 		}
 
 		// Sync the folders
@@ -1110,7 +1102,7 @@ private extension ReaderAPIAccountDelegate {
 			guard let folder = folderDict[folderExternalID] else {
 				continue
 			}
-			let taggingFeedIDs = groupedTaggings.map { $0.feedID }
+			let taggingFeedIDs = Set(groupedTaggings.map { $0.feedID })
 
 			// Move any feeds not in the folder to the account
 			for feed in folder.topLevelFeeds {
@@ -1122,7 +1114,7 @@ private extension ReaderAPIAccountDelegate {
 			}
 
 			// Add any feeds not in the folder
-			let folderFeedIds = folder.topLevelFeeds.map { $0.feedID }
+			let folderFeedIds = Set(folder.topLevelFeeds.map { $0.feedID })
 
 			for subscription in groupedTaggings {
 				let taggingFeedID = subscription.feedID
