@@ -21,7 +21,6 @@ public actor SyncDatabase {
 	public init(databasePath: String) {
 		let database = FMDatabase.openAndSetUpDatabase(path: databasePath)
 		database.runCreateStatements(Self.tableCreationStatements)
-		database.vacuumIfNeeded()
 
 		self.database = database
 		self.databasePath = databasePath
@@ -31,6 +30,14 @@ public actor SyncDatabase {
 
 	public func vacuum() {
 		database.vacuum()
+	}
+
+	public func vacuumIfNeeded() {
+		database.vacuumIfNeeded()
+	}
+
+	public func releaseMemory(checkpoint: Bool = false) {
+		database.releaseMemory(checkpoint: checkpoint)
 	}
 
 	public func enqueueStatuses(_ statuses: Set<SyncStatus>) throws {
@@ -96,6 +103,7 @@ private extension SyncDatabase {
 
 	static let tableCreationStatements = """
 	CREATE TABLE if not EXISTS syncStatus (articleID TEXT NOT NULL, key TEXT NOT NULL, flag BOOL NOT NULL DEFAULT 0, selected BOOL NOT NULL DEFAULT 0, PRIMARY KEY (articleID, key));
+	CREATE INDEX if not EXISTS syncStatus_key_articleID on syncStatus (key, articleID);
 	"""
 
 	func _resetAllSelectedForProcessing() {

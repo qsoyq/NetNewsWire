@@ -55,14 +55,17 @@ struct SyncStatusTable {
 		let statusesByKey = Dictionary(grouping: statuses, by: \.key)
 		for (key, statusesForKey) in statusesByKey {
 			let articleIDs = statusesForKey.map { $0.articleID }
-			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(articleIDs.count))
-			var parameters = articleIDs.map { $0 as AnyObject }
-			parameters.append(key.rawValue as AnyObject)
-			let updateSQL = "update \(name) set selected = true where articleID in \(placeholders) and key = ?"
-			guard database.executeUpdate(updateSQL, withArgumentsIn: parameters) else {
-				let error = database.syncDatabaseError(operation: "Marking \(articleIDs.count) \(key.rawValue) statuses as in flight")
-				database.rollback()
-				throw error
+			for chunkStart in stride(from: 0, to: articleIDs.count, by: 500) {
+				let chunk = Array(articleIDs[chunkStart..<min(chunkStart + 500, articleIDs.count)])
+				let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(chunk.count))
+				var parameters = chunk.map { $0 as AnyObject }
+				parameters.append(key.rawValue as AnyObject)
+				let updateSQL = "update \(name) set selected = true where articleID in \(placeholders) and key = ?"
+				guard database.executeUpdate(updateSQL, withArgumentsIn: parameters) else {
+					let error = database.syncDatabaseError(operation: "Marking \(articleIDs.count) \(key.rawValue) statuses as in flight")
+					database.rollback()
+					throw error
+				}
 			}
 		}
 
@@ -93,7 +96,7 @@ struct SyncStatusTable {
 	}
 
 	static func resetAllSelectedForProcessing(database: FMDatabase) throws {
-		let updateSQL = "update \(name) set selected = false"
+		let updateSQL = "update \(name) set selected = false where selected != 0"
 		guard database.executeUpdateInTransaction(updateSQL) else {
 			throw database.syncDatabaseError(operation: "Returning all in-flight statuses to the queue")
 		}
@@ -108,14 +111,24 @@ struct SyncStatusTable {
 		}
 
 		let operation = "Returning \(articleIDs.count) in-flight statuses to the queue"
-		var parameters = articleIDs.map { $0 as AnyObject }
-		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(articleIDs.count))
-		var updateSQL = "update \(name) set selected = false where articleID in \(placeholders)"
-		if let key {
-			updateSQL += " and key = ?"
-			parameters.append(key.rawValue as AnyObject)
+		let allIDs = Array(articleIDs)
+		database.beginTransaction()
+		for chunkStart in stride(from: 0, to: allIDs.count, by: 500) {
+			let chunk = Array(allIDs[chunkStart..<min(chunkStart + 500, allIDs.count)])
+			var parameters = chunk.map { $0 as AnyObject }
+			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(chunk.count))
+			var updateSQL = "update \(name) set selected = false where articleID in \(placeholders)"
+			if let key {
+				updateSQL += " and key = ?"
+				parameters.append(key.rawValue as AnyObject)
+			}
+			guard database.executeUpdate(updateSQL, withArgumentsIn: parameters) else {
+				let error = database.syncDatabaseError(operation: operation)
+				database.rollback()
+				throw error
+			}
 		}
-		guard database.executeUpdateInTransaction(updateSQL, withArgumentsIn: parameters) else {
+		guard database.commit() else {
 			throw database.syncDatabaseError(operation: operation)
 		}
 	}
@@ -126,14 +139,24 @@ struct SyncStatusTable {
 		}
 
 		let operation = "Deleting \(articleIDs.count) sent statuses"
-		var parameters = articleIDs.map { $0 as AnyObject }
-		let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(articleIDs.count))
-		var deleteSQL = "delete from \(name) where selected = true and articleID in \(placeholders)"
-		if let key {
-			deleteSQL += " and key = ?"
-			parameters.append(key.rawValue as AnyObject)
+		let allIDs = Array(articleIDs)
+		database.beginTransaction()
+		for chunkStart in stride(from: 0, to: allIDs.count, by: 500) {
+			let chunk = Array(allIDs[chunkStart..<min(chunkStart + 500, allIDs.count)])
+			var parameters = chunk.map { $0 as AnyObject }
+			let placeholders = NSString.rs_SQLValueList(withPlaceholders: UInt(chunk.count))
+			var deleteSQL = "delete from \(name) where selected = true and articleID in \(placeholders)"
+			if let key {
+				deleteSQL += " and key = ?"
+				parameters.append(key.rawValue as AnyObject)
+			}
+			guard database.executeUpdate(deleteSQL, withArgumentsIn: parameters) else {
+				let error = database.syncDatabaseError(operation: operation)
+				database.rollback()
+				throw error
+			}
 		}
-		guard database.executeUpdateInTransaction(deleteSQL, withArgumentsIn: parameters) else {
+		guard database.commit() else {
 			throw database.syncDatabaseError(operation: operation)
 		}
 	}
@@ -175,8 +198,8 @@ private extension SyncStatusTable {
 	// <https://github.com/Ranchero-Software/NetNewsWire/issues/4280>
 	static func selectPendingArticleIDs(_ statusKey: ArticleStatus.Key, database: FMDatabase) throws -> Set<String> {
 		let operation = "Reading pending \(statusKey.rawValue) statuses"
-		let sql = "select articleID from \(name) where key = \"\(statusKey.rawValue)\";"
-		guard let resultSet = database.executeQuery(sql, withArgumentsIn: nil) else {
+		let sql = "select articleID from \(name) where key = ?;"
+		guard let resultSet = database.executeQuery(sql, withArgumentsIn: [statusKey.rawValue]) else {
 			throw database.syncDatabaseError(operation: operation)
 		}
 

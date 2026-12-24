@@ -18,12 +18,24 @@ public actor ErrorLogDatabase {
 
 	private static let tableCreationStatements = "CREATE TABLE if not EXISTS errors (id INTEGER PRIMARY KEY AUTOINCREMENT, date REAL NOT NULL, sourceName TEXT NOT NULL, sourceID INTEGER NOT NULL, operation TEXT NOT NULL DEFAULT '', fileName TEXT NOT NULL DEFAULT '', functionName TEXT NOT NULL DEFAULT '', lineNumber INTEGER NOT NULL DEFAULT 0, errorMessage TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 3);"
 
+	private static let retentionDays: TimeInterval = 30 * 24 * 60 * 60
+
 	public init(databasePath: String) {
 		self.databasePath = databasePath
 		let database = FMDatabase.openAndSetUpDatabase(path: databasePath)
-		database.runCreateStatements(Self.tableCreationStatements)
-		Self.migrateLevelColumnIfNeeded(database)
-		database.vacuumIfNeeded()
+
+		var version = 0
+		if let rs = database.executeQuery("PRAGMA user_version;", withArgumentsIn: nil) {
+			if rs.next() {
+				version = Int(rs.int(forColumnIndex: 0))
+			}
+			rs.close()
+		}
+		if version < 1 {
+			database.runCreateStatements(Self.tableCreationStatements)
+			Self.migrateLevelColumnIfNeeded(database)
+			database.executeStatements("PRAGMA user_version = 1;")
+		}
 
 		self.database = database
 
@@ -37,7 +49,17 @@ public actor ErrorLogDatabase {
 	}
 
 	public func vacuum() {
+		ErrorLogTable.pruneEntries(olderThan: Date().timeIntervalSince1970 - Self.retentionDays, database: database)
 		database.vacuum()
+	}
+
+	public func vacuumIfNeeded() {
+		ErrorLogTable.pruneEntries(olderThan: Date().timeIntervalSince1970 - Self.retentionDays, database: database)
+		database.vacuumIfNeeded()
+	}
+
+	public func releaseMemory(checkpoint: Bool = false) {
+		database.releaseMemory(checkpoint: checkpoint)
 	}
 
 	public func allEntries() -> [ErrorLogEntry] {

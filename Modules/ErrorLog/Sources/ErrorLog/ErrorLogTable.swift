@@ -70,6 +70,10 @@ struct ErrorLogTable {
 	static func deleteAllEntries(database: FMDatabase) {
 		database.executeUpdateInTransaction("delete from \(name)")
 	}
+
+	static func pruneEntries(olderThan cutoffTimestamp: TimeInterval, database: FMDatabase) {
+		database.executeUpdateInTransaction("delete from \(name) where date < ?", withArgumentsIn: [cutoffTimestamp])
+	}
 }
 
 private extension ErrorLogTable {
