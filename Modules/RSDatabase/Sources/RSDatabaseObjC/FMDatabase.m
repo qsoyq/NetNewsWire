@@ -329,11 +329,35 @@ static int FMDBDatabaseBusyHandler(void *f, int count) {
 }
 
 
+static const NSUInteger kFMDBMaxCachedStatementQueries = 128;
+
 - (void)setCachedStatement:(FMStatement*)statement forQuery:(NSString*)query {
 
 	if (!query) {
 		return;
 	}
+
+    if ([_cachedStatements count] >= kFMDBMaxCachedStatementQueries && ![_cachedStatements objectForKey:query]) {
+        NSArray<NSString *> *keys = [_cachedStatements allKeys];
+        NSUInteger targetCount = kFMDBMaxCachedStatementQueries / 2;
+        for (NSString *existingKey in keys) {
+            if ([_cachedStatements count] <= targetCount) {
+                break;
+            }
+            NSMutableSet *existingStatements = [_cachedStatements objectForKey:existingKey];
+            BOOL anyInUse = NO;
+            for (FMStatement *s in existingStatements) {
+                if ([s inUse]) {
+                    anyInUse = YES;
+                    break;
+                }
+            }
+            if (!anyInUse) {
+                [existingStatements makeObjectsPerformSelector:@selector(close)];
+                [_cachedStatements removeObjectForKey:existingKey];
+            }
+        }
+    }
 	
     query = [query copy]; // in case we got handed in a mutable string...
     [statement setQuery:query];
@@ -1084,6 +1108,7 @@ static int FMDBDatabaseBusyHandler(void *f, int count) {
     if (cachedStmt) {
         [cachedStmt setUseCount:[cachedStmt useCount] + 1];
         closeErrorCode = sqlite3_reset(pStmt);
+        sqlite3_clear_bindings(pStmt);
     }
     else {
         /* Finalize the virtual machine. This releases all memory and other
@@ -1417,6 +1442,7 @@ void FMDBBlockSQLiteCallBackFunction(sqlite3_context *context, int argc, sqlite3
 - (void)reset {
     if (_statement) {
         sqlite3_reset(_statement);
+        sqlite3_clear_bindings(_statement);
     }
     
     _inUse = NO;

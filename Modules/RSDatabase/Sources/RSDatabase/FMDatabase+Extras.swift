@@ -7,6 +7,7 @@
 
 import Foundation
 import RSDatabaseObjC
+import SQLite3
 import os
 
 public extension FMDatabase {
@@ -14,14 +15,52 @@ public extension FMDatabase {
 	static func openAndSetUpDatabase(path: String) -> FMDatabase {
 		let database = FMDatabase(path: path)!
 
-		database.open()
-		// All databases are single-connection and serialized — WAL gains us nothing
-		// and produces extra -wal/-shm files that bloat on disk.
-		database.executeStatements("PRAGMA journal_mode = DELETE;")
-		database.executeStatements("PRAGMA synchronous = 1;")
+		let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
+		if !database.open(withFlags: flags) {
+			database.open()
+		}
+		database.setMaxBusyRetryTimeInterval(2.0)
+		configurePerformancePragmas(database, path: path)
 		database.setShouldCacheStatements(true)
 
 		return database
+	}
+
+	static func configurePerformancePragmas(_ database: FMDatabase, path: String) {
+		let isInMemory = path.isEmpty || path == ":memory:"
+		if !isInMemory {
+			database.executeStatements("""
+				PRAGMA journal_mode = WAL;
+				PRAGMA synchronous = NORMAL;
+				PRAGMA temp_store = MEMORY;
+				PRAGMA mmap_size = 16777216;
+				PRAGMA journal_size_limit = 4194304;
+				PRAGMA wal_autocheckpoint = 1000;
+			""")
+		} else {
+			database.executeStatements("""
+				PRAGMA synchronous = NORMAL;
+				PRAGMA temp_store = MEMORY;
+			""")
+		}
+	}
+
+	func checkpointWAL(truncate: Bool = false) {
+		let mode = truncate ? "TRUNCATE" : "PASSIVE"
+		executeStatements("PRAGMA wal_checkpoint(\(mode));")
+	}
+
+	func releaseMemory(checkpoint: Bool = false) {
+		clearCachedStatements()
+		if checkpoint {
+			let path = databasePath() ?? ""
+			if !path.isEmpty && path != ":memory:" && FileManager.default.fileExists(atPath: path) {
+				checkpointWAL(truncate: true)
+			}
+		}
+		if let handle = sqliteHandle() {
+			sqlite3_db_release_memory(OpaquePointer(handle))
+		}
 	}
 
 	/// Returns false if the update failed and the transaction was rolled back.

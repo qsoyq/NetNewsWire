@@ -64,7 +64,13 @@ public extension DatabaseTable {
 	// MARK: Counting
 
 	func numberWithSQLAndParameters(_ sql: String, _ parameters: [Any], in database: FMDatabase) -> Int {
-		guard let resultSet = database.executeQuery(sql, withArgumentsIn: parameters), resultSet.next() else {
+		guard let resultSet = database.executeQuery(sql, withArgumentsIn: parameters) else {
+			return 0
+		}
+		defer {
+			resultSet.close()
+		}
+		guard resultSet.next() else {
 			return 0
 		}
 		return Int(resultSet.int(forColumnIndex: 0))
@@ -73,11 +79,16 @@ public extension DatabaseTable {
 	// MARK: Columns
 
 	func containsColumn(_ columnName: String, in database: FMDatabase) -> Bool {
-		if let resultSet = database.executeQuery("select * from \(name) limit 1;", withArgumentsIn: nil) {
-			if let columnMap = resultSet.columnNameToIndexMap {
-				if columnMap[columnName.lowercased()] != nil {
-					return true
-				}
+		guard let resultSet = database.executeQuery("PRAGMA table_info(\(name));", withArgumentsIn: nil) else {
+			return false
+		}
+		defer {
+			resultSet.close()
+		}
+		let target = columnName.lowercased()
+		while resultSet.next() {
+			if let existing = resultSet.swiftString(forColumn: "name"), existing.lowercased() == target {
+				return true
 			}
 		}
 		return false

@@ -25,7 +25,7 @@ public extension FMResultSet {
 		var objects = [T]()
 		while next() {
 			if let obj = completion(self) {
-				objects += [obj]
+				objects.append(obj)
 			}
 		}
 		close()

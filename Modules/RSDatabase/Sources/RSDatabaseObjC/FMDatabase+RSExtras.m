@@ -22,6 +22,8 @@ static void logSQL(NSString *sql) {
 @implementation FMDatabase (RSExtras)
 
 
+static const NSUInteger kRSDatabaseInChunkSize = 500;
+
 #pragma mark - Deleting
 
 - (BOOL)rs_deleteRowsWhereKey:(NSString *)key inValues:(NSArray *)values tableName:(NSString *)tableName {
@@ -30,11 +32,27 @@ static void logSQL(NSString *sql) {
 		return YES;
 	}
 
-	NSString *placeholders = [NSString rs_SQLValueListWithPlaceholders:values.count];
-	NSString *sql = [NSString stringWithFormat:@"delete from %@ where %@ in %@", tableName, key, placeholders];
-	logSQL(sql);
+	NSUInteger total = values.count;
+	if (total <= kRSDatabaseInChunkSize) {
+		NSString *placeholders = [NSString rs_SQLValueListWithPlaceholders:total];
+		NSString *sql = [NSString stringWithFormat:@"delete from %@ where %@ in %@", tableName, key, placeholders];
+		logSQL(sql);
 
-	return [self executeUpdate:sql withArgumentsInArray:values];
+		return [self executeUpdate:sql withArgumentsInArray:values];
+	}
+
+	BOOL success = YES;
+	for (NSUInteger offset = 0; offset < total; offset += kRSDatabaseInChunkSize) {
+		NSUInteger length = MIN(kRSDatabaseInChunkSize, total - offset);
+		NSArray *chunk = [values subarrayWithRange:NSMakeRange(offset, length)];
+		NSString *placeholders = [NSString rs_SQLValueListWithPlaceholders:length];
+		NSString *sql = [NSString stringWithFormat:@"delete from %@ where %@ in %@", tableName, key, placeholders];
+		logSQL(sql);
+		if (![self executeUpdate:sql withArgumentsInArray:chunk]) {
+			success = NO;
+		}
+	}
+	return success;
 }
 
 
@@ -97,7 +115,9 @@ static void logSQL(NSString *sql) {
 	logSQL(sql);
 	FMResultSet *rs = [self executeQuery:sql, value];
 
-	return [rs next];
+	BOOL exists = [rs next];
+	[rs close];
+	return exists;
 }
 
 
@@ -107,10 +127,8 @@ static void logSQL(NSString *sql) {
 	logSQL(sql);
 	FMResultSet *rs = [self executeQuery:sql];
 
-	BOOL isEmpty = YES;
-	while ([rs next]) {
-		isEmpty = NO;
-	}
+	BOOL isEmpty = ![rs next];
+	[rs close];
 	return isEmpty;
 }
 
@@ -125,23 +143,45 @@ static void logSQL(NSString *sql) {
 
 - (BOOL)rs_updateRowsWithDictionary:(NSDictionary *)d whereKey:(NSString *)key inValues:(NSArray *)keyValues tableName:(NSString *)tableName {
 
-	NSMutableArray *keys = [NSMutableArray new];
-	NSMutableArray *values = [NSMutableArray new];
+	if ([keyValues count] < 1 || [d count] < 1) {
+		return YES;
+	}
 
-	[d enumerateKeysAndObjectsUsingBlock:^(id  _Nonnull key, id  _Nonnull obj, BOOL * _Nonnull stop) {
-		[keys addObject:key];
-		[values addObject:obj];
-	}];
+	NSArray *keys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
+	NSArray *values = [d objectsForKeys:keys notFoundMarker:[NSNull null]];
 
 	NSString *keyPlaceholders = [NSString rs_SQLKeyPlaceholderPairsWithKeys:keys];
-	NSString *keyValuesPlaceholder = [NSString rs_SQLValueListWithPlaceholders:keyValues.count];
-	NSString *sql = [NSString stringWithFormat:@"update %@ set %@ where %@ in %@", tableName, keyPlaceholders, key, keyValuesPlaceholder];
 
-	NSMutableArray *parameters = values;
-	[parameters addObjectsFromArray:keyValues];
-	logSQL(sql);
+	NSUInteger total = keyValues.count;
+	if (total <= kRSDatabaseInChunkSize) {
+		NSString *keyValuesPlaceholder = [NSString rs_SQLValueListWithPlaceholders:total];
+		NSString *sql = [NSString stringWithFormat:@"update %@ set %@ where %@ in %@", tableName, keyPlaceholders, key, keyValuesPlaceholder];
 
-	return [self executeUpdate:sql withArgumentsInArray:parameters];
+		NSMutableArray *parameters = [NSMutableArray arrayWithCapacity:values.count + total];
+		[parameters addObjectsFromArray:values];
+		[parameters addObjectsFromArray:keyValues];
+		logSQL(sql);
+
+		return [self executeUpdate:sql withArgumentsInArray:parameters];
+	}
+
+	BOOL success = YES;
+	for (NSUInteger offset = 0; offset < total; offset += kRSDatabaseInChunkSize) {
+		NSUInteger length = MIN(kRSDatabaseInChunkSize, total - offset);
+		NSArray *chunk = [keyValues subarrayWithRange:NSMakeRange(offset, length)];
+		NSString *keyValuesPlaceholder = [NSString rs_SQLValueListWithPlaceholders:length];
+		NSString *sql = [NSString stringWithFormat:@"update %@ set %@ where %@ in %@", tableName, keyPlaceholders, key, keyValuesPlaceholder];
+
+		NSMutableArray *parameters = [NSMutableArray arrayWithCapacity:values.count + length];
+		[parameters addObjectsFromArray:values];
+		[parameters addObjectsFromArray:chunk];
+		logSQL(sql);
+
+		if (![self executeUpdate:sql withArgumentsInArray:parameters]) {
+			success = NO;
+		}
+	}
+	return success;
 }
 
 
@@ -156,7 +196,7 @@ static void logSQL(NSString *sql) {
 
 - (BOOL)rs_insertRowWithDictionary:(NSDictionary *)d insertType:(RSDatabaseInsertType)insertType tableName:(NSString *)tableName {
 
-	NSArray *keys = d.allKeys;
+	NSArray *keys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
 	NSArray *values = [d objectsForKeys:keys notFoundMarker:[NSNull null]];
 	
 	NSString *sqlKeysList = [NSString rs_SQLKeysListWithArray:keys];

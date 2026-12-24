@@ -112,6 +112,13 @@ public final class DatabaseQueue: Sendable {
 			}
 		}
 	}
+
+	/// Release SQLite page cache and cached prepared statements.
+	public func releaseMemory(checkpoint: Bool = false) {
+		runInDatabase { database in
+			database.releaseMemory(checkpoint: checkpoint)
+		}
+	}
 }
 
 private extension DatabaseQueue {
@@ -136,11 +143,12 @@ private extension DatabaseQueue {
 	}
 
 	func openDatabase(_ database: FMDatabase) {
-		database.open()
-		// All databases are single-connection and serialized — WAL gains us nothing
-		// and produces extra -wal/-shm files that bloat on disk.
-		database.executeStatements("PRAGMA journal_mode = DELETE;")
-		database.executeStatements("PRAGMA synchronous = 1;")
+		let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
+		if !database.open(withFlags: flags) {
+			database.open()
+		}
+		database.setMaxBusyRetryTimeInterval(2.0)
+		FMDatabase.configurePerformancePragmas(database, path: databasePath)
 		database.setShouldCacheStatements(true)
 	}
 }
