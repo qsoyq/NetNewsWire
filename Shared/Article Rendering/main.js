@@ -46,19 +46,26 @@ function stripStyles() {
 // Constrain the height of iframes whose heights are defined relative to the document body to be at most
 // 50% of the viewport width.
 function constrainBodyRelativeIframes() {
-	let iframes = document.getElementsByTagName("iframe");
-
-	for (iframe of iframes) {
+	const iframes = document.getElementsByTagName("iframe");
+	if (iframes.length === 0) {
+		return;
+	}
+	// Batch layout reads before class mutations to avoid forced reflows per iframe.
+	const toConstrain = [];
+	for (const iframe of iframes) {
+		const heightAttribute = iframe.style.height;
+		if (!/%|vw|vh$/i.test(heightAttribute)) {
+			continue;
+		}
 		// The article body container is positioned, so it — not document.body —
 		// is the offsetParent for iframes with no positioned ancestor in the content.
 		const offsetParent = iframe.offsetParent;
 		if (offsetParent === document.body || (offsetParent && (offsetParent.classList.contains("articleBody") || offsetParent.classList.contains("article-body")))) {
-			let heightAttribute = iframe.style.height;
-
-			if (/%|vw|vh$/i.test(heightAttribute)) {
-				iframe.classList.add("nnw-constrained");
-			}
+			toConstrain.push(iframe);
 		}
+	}
+	for (const iframe of toConstrain) {
+		iframe.classList.add("nnw-constrained");
 	}
 }
 
@@ -75,20 +82,35 @@ function convertImgSrc() {
 
 // Wrap tables in an overflow-x: auto; div
 function wrapTables() {
-	var tables = document.querySelectorAll("div.articleBody table");
+	const tables = document.querySelectorAll("div.articleBody table");
+	if (tables.length === 0) {
+		return;
+	}
 
-	for (table of tables) {
-		var wrapper = document.createElement("div");
+	// Read computed margins in one batch before mutating the DOM to prevent per-table layout thrashing.
+	const tableInfo = [];
+	for (const table of tables) {
+		const style = getComputedStyle(table);
+		tableInfo.push({
+			table: table,
+			resetLeft: parseFloat(style.marginLeft) < 0,
+			resetRight: parseFloat(style.marginRight) < 0
+		});
+	}
+
+	for (const info of tableInfo) {
+		const table = info.table;
+		const wrapper = document.createElement("div");
 		wrapper.className = "nnw-overflow";
 		table.parentNode.insertBefore(wrapper, table);
 		wrapper.appendChild(table);
 
 		// A negative side margin — usually from the site's own page layout —
 		// would put part of the table where the wrapper can't scroll to it.
-		if (parseFloat(getComputedStyle(table).marginLeft) < 0) {
+		if (info.resetLeft) {
 			table.style.marginLeft = "0";
 		}
-		if (parseFloat(getComputedStyle(table).marginRight) < 0) {
+		if (info.resetRight) {
 			table.style.marginRight = "0";
 		}
 	}
@@ -175,7 +197,9 @@ function flattenPreElements() {
 
 function reloadArticleImage(imageSrc) {
 	var image = document.getElementById("nnwImageIcon");
-	image.src = imageSrc + "?" + new Date().getTime();
+	if (image) {
+		image.src = imageSrc + "?" + new Date().getTime();
+	}
 }
 
 function stopMediaPlayback() {
@@ -248,7 +272,6 @@ function processPage() {
 	inlineVideos();
 	enableIframePiP();
 	setupWebViewPiPHandler();
-	stripStyles();
 	sizeTailwindSVGs();
 	constrainBodyRelativeIframes();
 	convertImgSrc();

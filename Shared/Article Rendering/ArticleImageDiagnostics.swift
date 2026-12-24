@@ -38,9 +38,10 @@ enum ArticleImageDiagnostics {
 		}
 	}
 
+	private static let imgSrcRegex = try? NSRegularExpression(pattern: "<img\\b[^>]*?\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']", options: [.caseInsensitive])
+
 	static func imageSources(inHTML html: String) -> [String] {
-		let pattern = "<img\\b[^>]*?\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']"
-		guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+		guard html.range(of: "<img", options: .caseInsensitive) != nil, let regex = imgSrcRegex else {
 			return []
 		}
 

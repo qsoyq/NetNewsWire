@@ -67,10 +67,12 @@ final class WebViewController: UIViewController {
 	private var bottomShowBarsViewConstraint: NSLayoutConstraint!
 
 	private var webView: PreloadedWebView? {
-		return view.subviews[0] as? PreloadedWebView
+		return view.subviews.first as? PreloadedWebView
 	}
 
 	private var webViewProcessDidTerminate = false
+	private var isDequeuingWebView = false
+	private var webViewDequeueGeneration = 0
 
 	private lazy var contextMenuInteraction = UIContextMenuInteraction(delegate: self)
 	private var isFullScreenAvailable: Bool {
@@ -141,17 +143,25 @@ final class WebViewController: UIViewController {
 	private(set) var article: Article?
 
 	let scrollPositionQueue = CoalescingQueue(name: "Article Scroll Position", interval: 0.3, maxInterval: 0.3)
-	var windowScrollY = 0 {
-		didSet {
-			if windowScrollY != AppDefaults.shared.articleWindowScrollY {
-				AppDefaults.shared.articleWindowScrollY = windowScrollY
-			}
-		}
-	}
+	var windowScrollY = 0
 	private var restoreWindowScrollY: Int?
 	private var isArticleContentJavascriptEnabled = AppDefaults.shared.isArticleContentJavascriptEnabled
 	private var automaticallyExpandArticleDetails = AppDefaults.shared.automaticallyExpandArticleDetails
 	private var lockArticlePageDirection = AppDefaults.shared.lockArticlePageDirection
+
+	deinit {
+		imageDownloadTask?.cancel()
+		articleImageSummaryTask?.cancel()
+		mediaSaveTask?.cancel()
+		for task in thumbnailFallbackTasks.values {
+			task.cancel()
+		}
+		if let extractor = articleExtractor {
+			Task { @MainActor in
+				extractor.cancel()
+			}
+		}
+	}
 
 	override func viewDidLoad() {
 		super.viewDidLoad()
@@ -182,14 +192,20 @@ final class WebViewController: UIViewController {
 
 	override func viewDidAppear(_ animated: Bool) {
 		super.viewDidAppear(animated)
-		if let webView {
+		if let webView, isArticleDocumentReady, AppDefaults.shared.automaticallyExpandArticleDetails {
 			Task {
-				try? await ArticleDisclosureController.configure(webView, enabled: AppDefaults.shared.automaticallyExpandArticleDetails)
+				try? await ArticleDisclosureController.configure(webView, enabled: true)
 			}
 		}
 		articleTranslationController.setActive(true)
 		videoPreviewController.setActive(true)
-		ArticlePrefetcher.shared.prefetchNextArticle(after: article, coordinator: coordinator)
+		Task { @MainActor [weak self] in
+			await Task.yield()
+			guard let self, self.viewIfLoaded?.window != nil else {
+				return
+			}
+			ArticlePrefetcher.shared.prefetchNextArticle(after: self.article, coordinator: self.coordinator)
+		}
 		videoPresentationEnabled = true
 		startNativeVideoDirectly()
 		presentPendingMediaSaveResult()
@@ -204,6 +220,8 @@ final class WebViewController: UIViewController {
 
 	override func viewWillDisappear(_ animated: Bool) {
 		super.viewWillDisappear(animated)
+		scrollPositionDidChange()
+		persistWindowScrollYIfNeeded()
 		articleTranslationController.setActive(false)
 		videoPreviewController.setActive(false)
 		// Pause in-flight media before the view goes away. Leaving a video playing during
@@ -226,6 +244,8 @@ final class WebViewController: UIViewController {
 	// MARK: Notifications
 
 	@objc func handleSceneDidEnterBackground(_ notification: Notification) {
+		scrollPositionDidChange()
+		persistWindowScrollYIfNeeded()
 		// The share sheet is a popover on iPad. Opening the article in another browser
 		// from it backgrounds NetNewsWire mid-presentation, orphaning the popover so it
 		// can't be dismissed by tapping outside on return. Dismiss it on backgrounding. (#4269)
@@ -235,14 +255,31 @@ final class WebViewController: UIViewController {
 	}
 
 	@objc func feedIconDidBecomeAvailable(_ note: Notification) {
+		guard viewIfLoaded?.window != nil, let article, let feed = note.userInfo?[UserInfoKey.feed] as? Feed, feed === article.feed else {
+			return
+		}
 		reloadArticleImage()
 	}
 
 	@objc func avatarDidBecomeAvailable(_ note: Notification) {
+		guard viewIfLoaded?.window != nil, let article, let avatarURL = note.userInfo?["url"] as? String else {
+			return
+		}
+		guard let authors = article.authors, authors.contains(where: { $0.avatarURL == avatarURL }) else {
+			return
+		}
 		reloadArticleImage()
 	}
 
 	@objc func faviconDidBecomeAvailable(_ note: Notification) {
+		guard viewIfLoaded?.window != nil, let article, let feed = article.feed else {
+			return
+		}
+		if let faviconURL = note.userInfo?[FaviconDownloader.UserInfoKey.faviconURL] as? String,
+		   let feedFaviconURL = FaviconDownloader.shared.cachedFaviconURL(for: feed),
+		   feedFaviconURL != faviconURL {
+			return
+		}
 		reloadArticleImage()
 	}
 
@@ -303,6 +340,7 @@ final class WebViewController: UIViewController {
 			articleTranslationController.documentWillChange()
 			resetNativeVideoAutoplay()
 			invalidateImageDownload()
+			transition.originImage = nil
 			self.article = article
 			consumeExistingVideoPlayback()
 			// A restoration offset belongs only to the article it was saved for.
@@ -990,24 +1028,38 @@ extension WebViewController: WKScriptMessageHandler {
 
 extension WebViewController: UIScrollViewDelegate {
 
+	func persistWindowScrollYIfNeeded() {
+		if windowScrollY != AppDefaults.shared.articleWindowScrollY {
+			AppDefaults.shared.articleWindowScrollY = windowScrollY
+		}
+	}
+
 	func scrollViewDidScroll(_ scrollView: UIScrollView) {
 		scrollPositionQueue.add(self, #selector(scrollPositionDidChange))
 	}
 
-	@objc func scrollPositionDidChange() {
-		let articleIDWhenAsked = article?.articleID
-		webView?.evaluateJavaScript("window.scrollY") { (scrollY, error) in
-			guard error == nil else { return }
-			// A late callback must not record the previous article’s offset.
-			// <https://github.com/Ranchero-Software/NetNewsWire/issues/5243>
-			guard articleIDWhenAsked == self.article?.articleID else {
-				return
-			}
-			let javascriptScrollY = scrollY as? Int ?? 0
-			// I don't know why this value gets returned sometimes, but it is in error
-			guard javascriptScrollY != 33554432 else { return }
-			self.windowScrollY = javascriptScrollY
+	func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+		if !decelerate {
+			scrollPositionDidChange()
+			persistWindowScrollYIfNeeded()
 		}
+	}
+
+	func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+		scrollPositionDidChange()
+		persistWindowScrollYIfNeeded()
+	}
+
+	@objc func scrollPositionDidChange() {
+		guard let webView, article != nil else {
+			return
+		}
+		// Read scroll offset natively from UIScrollView instead of crossing WebContent IPC every 300ms.
+		let offsetY = Int(max(0, webView.scrollView.contentOffset.y + webView.scrollView.adjustedContentInset.top))
+		guard offsetY != 33554432 else {
+			return
+		}
+		self.windowScrollY = offsetY
 	}
 }
 
@@ -1469,11 +1521,43 @@ private extension WebViewController {
 			return
 		}
 
+		// If a WebView dequeue is already in flight and we don't need a forced replacement,
+		// let that single dequeue complete and render the latest `self.article`.
+		if !replaceExistingWebView, !webViewProcessDidTerminate, isDequeuingWebView {
+			return
+		}
+
 		webViewProcessDidTerminate = false
+		isDequeuingWebView = true
+		webViewDequeueGeneration += 1
+		let generation = webViewDequeueGeneration
 
-		coordinator.webViewProvider.dequeueWebView { webView in
+		if replaceExistingWebView, let existingWebView = webView {
+			existingWebView.navigationDelegate = nil
+			existingWebView.uiDelegate = nil
+			existingWebView.scrollView.delegate = nil
+			existingWebView.removeFromSuperview()
+		}
 
-			webView.ready {
+		coordinator.webViewProvider.dequeueWebView { [weak self] webView in
+			guard let self, self.webViewDequeueGeneration == generation else {
+				return
+			}
+
+			webView.ready { [weak self] in
+				guard let self, self.webViewDequeueGeneration == generation else {
+					return
+				}
+				self.isDequeuingWebView = false
+
+				for subview in self.view.subviews where subview is PreloadedWebView && subview !== webView {
+					if let stale = subview as? PreloadedWebView {
+						stale.navigationDelegate = nil
+						stale.uiDelegate = nil
+						stale.scrollView.delegate = nil
+					}
+					subview.removeFromSuperview()
+				}
 
 				// Add the webview
 				webView.translatesAutoresizingMaskIntoConstraints = false
@@ -1709,14 +1793,19 @@ private extension WebViewController {
 			if imageURL.scheme == "data" {
 				imageData = try? ArticleMediaSaver.dataURLData(clickMessage.imageURL)
 			} else {
-				imageData = try? await Downloader.shared.download(imageURL, userAgentStyle: .browser).data
+				var request = URLRequest(url: imageURL)
+				request.cachePolicy = .reloadIgnoringLocalCacheData
+				imageData = try? await Downloader.shared.download(request, userAgentStyle: .browser).data
 			}
+			guard let data = imageData, !data.isEmpty else {
+				return
+			}
+			let decodedImage = await ImageViewController.decodeImage(from: data)
 			// A late completion must not present the viewer over a different article
 			// or a returning app.
 			guard !Task.isCancelled, let self, self.canPresentArticleImage,
 				  self.imageRequestGeneration == generation, self.article === article, self.webView === webView,
-				  let data = imageData, !data.isEmpty,
-				  let image = UIImage(data: data) else {
+				  let image = decodedImage else {
 				return
 			}
 			self.imageOpenedFromThumbnail = fromThumbnail

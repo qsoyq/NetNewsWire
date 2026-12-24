@@ -20,17 +20,29 @@ import Articles
 	private static var contentBlockingRuleList: WKContentRuleList?
 	private static var configuredContentControllers = NSHashTable<WKUserContentController>.weakObjects()
 	private static let applicationNameForUserAgent = "NetNewsWire"
+	private static let cachedUserAgentKey = "CachedBrowserUserAgentValue"
+	private static let cachedUserAgentVersionKey = "CachedBrowserUserAgentVersion"
+	private static let contentBlockingRulesIdentifierPrefix = "ContentBlockingRules-v1-"
+
+	// Shared ephemeral data store so article web views reuse ephemeral HTTP/image caches
+	// instead of multiplying per-WebView network/cache memory. Cleared on lowMemory/background.
+	private(set) static var sharedEphemeralWebsiteDataStore = WKWebsiteDataStore.nonPersistent()
 
 	// Keeps the web view alive while resolveBrowserUserAgent() waits for its answer.
 	private static var userAgentWebView: WKWebView?
+
+	static func resetEphemeralWebsiteDataStore() {
+		sharedEphemeralWebsiteDataStore = WKWebsiteDataStore.nonPersistent()
+	}
 
 	static func configuration(with urlSchemeHandler: WKURLSchemeHandler) -> WKWebViewConfiguration {
 		assert(Thread.isMainThread)
 
 		let configuration = WKWebViewConfiguration()
 
-		// Ephemeral store so feed content can't persist cookies/localStorage across articles or launches.
-		configuration.websiteDataStore = .nonPersistent()
+		// Ephemeral store so feed content can't persist cookies/localStorage across launches,
+		// while sharing one ephemeral store across article views to avoid duplicating caches.
+		configuration.websiteDataStore = sharedEphemeralWebsiteDataStore
 
 		configuration.preferences = preferences
 		configuration.mediaTypesRequiringUserActionForPlayback = .all
@@ -90,41 +102,77 @@ import Articles
 
 	/// Ask WebKit for the article web view's user agent and use it for favicon
 	/// and homepage-HTML downloads, so the two match. Call early at app startup.
-	/// Until it resolves — or if it fails — UserAgent.browserUserAgent's fallback value applies.
+	/// Cached across launches per OS + app version so cold start avoids spinning up
+	/// a throwaway WKWebView and WebKit XPC processes before the first frame.
 	static func resolveBrowserUserAgent() {
-		let configuration = WKWebViewConfiguration()
-		configuration.applicationNameForUserAgent = applicationNameForUserAgent
-		let webView = WKWebView(frame: .zero, configuration: configuration)
-		userAgentWebView = webView
+		let versionSignature = currentUserAgentVersionSignature()
+		let defaults = UserDefaults.standard
+		if defaults.string(forKey: cachedUserAgentVersionKey) == versionSignature,
+		   let cached = defaults.string(forKey: cachedUserAgentKey),
+		   cached.hasPrefix("Mozilla/") {
+			UserAgent.browserUserAgent = cached
+			return
+		}
 
-		webView.evaluateJavaScript("navigator.userAgent") { result, _ in
-			if let userAgent = result as? String, userAgent.hasPrefix("Mozilla/") {
-				UserAgent.browserUserAgent = userAgent
+		// Defer throwaway WebView creation slightly so cold launch renders its first frame immediately.
+		DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+			let configuration = WKWebViewConfiguration()
+			configuration.websiteDataStore = .nonPersistent()
+			configuration.applicationNameForUserAgent = applicationNameForUserAgent
+			let webView = WKWebView(frame: .zero, configuration: configuration)
+			userAgentWebView = webView
+
+			webView.evaluateJavaScript("navigator.userAgent") { result, _ in
+				if let userAgent = result as? String, userAgent.hasPrefix("Mozilla/") {
+					UserAgent.browserUserAgent = userAgent
+					UserDefaults.standard.set(userAgent, forKey: cachedUserAgentKey)
+					UserDefaults.standard.set(versionSignature, forKey: cachedUserAgentVersionKey)
+				}
+				userAgentWebView = nil
 			}
-			userAgentWebView = nil
 		}
 	}
 
-	/// Compile content blocking rules. Call early at app startup.
-	static func compileContentBlockingRules() async {
+	private static func currentUserAgentVersionSignature() -> String {
+		let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+		let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+		let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+		return "\(osVersion)|\(appVersion)|\(appBuild)|\(applicationNameForUserAgent)"
+	}
 
+	/// Compile content blocking rules. Call early at app startup.
+	/// Looks up already-compiled rules by bundle hash first to avoid recompiling on every launch.
+	static func compileContentBlockingRules() async {
 		guard let url = Bundle.main.url(forResource: "ContentRules", withExtension: "json") else {
 			logger.warning("WebViewConfiguration: ContentRules.json not found in bundle")
 			return
 		}
 
-		let rulesJSON: String
-		do {
-			rulesJSON = try String(contentsOf: url, encoding: .utf8)
-		} catch {
-			logger.error("WebViewConfiguration: Failed to read ContentRules.json: \(error.localizedDescription)")
+		let prefix = contentBlockingRulesIdentifierPrefix
+		let fileDataAndID: (String, String)? = await Task.detached(priority: .utility) {
+			guard let data = try? Data(contentsOf: url),
+				  let json = String(data: data, encoding: .utf8) else {
+				return nil
+			}
+			let digest = data.md5String ?? String(data.count)
+			return (json, "\(prefix)\(digest)")
+		}.value
+
+		guard let (rulesJSON, identifier) = fileDataAndID else {
+			logger.error("WebViewConfiguration: Failed to read ContentRules.json")
 			return
 		}
 
 		let startTime = CFAbsoluteTimeGetCurrent()
+		if let existingRuleList = try? await WKContentRuleListStore.default().contentRuleList(forIdentifier: identifier) {
+			contentBlockingRuleList = existingRuleList
+			let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+			logger.info("WebViewConfiguration: Loaded cached content blocking rules in \(elapsed, format: .fixed(precision: 4))s")
+			return
+		}
 
 		do {
-			let ruleList = try await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "ContentBlockingRules", encodedContentRuleList: rulesJSON)
+			let ruleList = try await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: rulesJSON)
 			let elapsed = CFAbsoluteTimeGetCurrent() - startTime
 			if let ruleList {
 				contentBlockingRuleList = ruleList
@@ -132,7 +180,7 @@ import Articles
 			}
 		} catch {
 			let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-			logger.error("WebViewConfiguration: Failed to compile content blocking rules in \(elapsed, format: .fixed(precision: 4))s: \(error.localizedDescription)")
+			logger.error("WebViewConfiguration: Failed to compile content blocking rules in \(elapsed, format: .fixed(precision: 4))s")
 		}
 	}
 }

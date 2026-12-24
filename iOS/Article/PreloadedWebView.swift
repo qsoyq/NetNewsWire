@@ -15,9 +15,16 @@ final class PreloadedWebView: WKWebView {
 	private var readyCompletion: (() -> Void)?
 	private var fullscreenStateObservation: NSKeyValueObservation?
 
-	init(articleIconSchemeHandler: ArticleIconSchemeHandler) {
+	init(articleIconSchemeHandler: ArticleIconSchemeHandler, skipBlankPreload: Bool = false) {
 		let configuration = WebViewConfiguration.configuration(with: articleIconSchemeHandler)
 		super.init(frame: .zero, configuration: configuration)
+		// Avoid white flash in dark mode without forcing a blocking blank.html roundtrip on cold open.
+		isOpaque = false
+		backgroundColor = .clear
+		scrollView.backgroundColor = .clear
+		if skipBlankPreload {
+			isReady = true
+		}
 		fullscreenStateObservation = observe(\.fullscreenState, options: []) { [weak self] _, _ in
 			Task { @MainActor in
 				guard let self else {
@@ -34,6 +41,7 @@ final class PreloadedWebView: WKWebView {
 	}
 
 	func preload() {
+		isReady = false
 		navigationDelegate = self
 		loadFileURL(ArticleRenderer.blank.url, allowingReadAccessTo: ArticleRenderer.blank.baseURL)
 	}
@@ -47,22 +55,38 @@ final class PreloadedWebView: WKWebView {
 	}
 }
 
-// MARK: WKScriptMessageHandler
+// MARK: WKNavigationDelegate
 
 extension PreloadedWebView: WKNavigationDelegate {
 
 	func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-		isReady = true
-		if let completion = readyCompletion {
-			completeRequest(completion: completion)
-			readyCompletion = nil
-		}
+		finishPreload()
+	}
+
+	func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+		finishPreload()
+	}
+
+	func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+		finishPreload()
+	}
+
+	func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+		finishPreload()
 	}
 }
 
 // MARK: Private
 
 private extension PreloadedWebView {
+
+	func finishPreload() {
+		isReady = true
+		if let completion = readyCompletion {
+			readyCompletion = nil
+			completeRequest(completion: completion)
+		}
+	}
 
 	func completeRequest(completion: @escaping () -> Void) {
 		isReady = false

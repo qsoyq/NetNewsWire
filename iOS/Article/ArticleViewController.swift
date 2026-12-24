@@ -361,6 +361,9 @@ final class ArticleViewController: UIViewController {
 	}
 
 	func updateUI() {
+		guard isViewLoaded else {
+			return
+		}
 		// A settings sheet does not always trigger viewWillAppear when dismissed.
 		doubleTapToGoBackGestureRecognizer.isEnabled = AppDefaults.shared.doubleTapToGoBack
 		quickSettingsBarButtonItem.isEnabled = article != nil && !isPageTransitionInProgress

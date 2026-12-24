@@ -7,6 +7,7 @@
 //
 
 import UIKit
+import ImageIO
 import RSWeb
 
 struct ArticleGalleryImage: Codable {
@@ -271,19 +272,43 @@ final class ImageViewController: UIViewController {
 		image == nil && gallerySpinner.isAnimating
 	}
 
+	/// Decodes an image off the main thread, capping huge photos to `maxPixelSize` to avoid 100 MB+ bitmap allocations.
+	@concurrent static func decodeImage(from data: Data, maxPixelSize: Int = 3840) async -> UIImage? {
+		guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+			return UIImage(data: data)
+		}
+		if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+		   let width = properties[kCGImagePropertyPixelWidth] as? Int,
+		   let height = properties[kCGImagePropertyPixelHeight] as? Int,
+		   max(width, height) > maxPixelSize {
+			let options: [CFString: Any] = [
+				kCGImageSourceCreateThumbnailFromImageAlways: true,
+				kCGImageSourceCreateThumbnailWithTransform: true,
+				kCGImageSourceShouldCacheImmediately: true,
+				kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+			]
+			if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+				return UIImage(cgImage: cgImage)
+			}
+		}
+		return UIImage(data: data)
+	}
+
 	private static func loadImage(from source: String) async -> UIImage? {
 		let data: Data?
 		if source.hasPrefix("data:") {
 			data = try? ArticleMediaSaver.dataURLData(source)
 		} else if let url = URL(string: source), ["https", "http"].contains(url.scheme) {
-			data = try? await Downloader.shared.download(url, userAgentStyle: .browser).data
+			var request = URLRequest(url: url)
+			request.cachePolicy = .reloadIgnoringLocalCacheData
+			data = try? await Downloader.shared.download(request, userAgentStyle: .browser).data
 		} else {
 			data = nil
 		}
 		guard let data, !data.isEmpty else {
 			return nil
 		}
-		return UIImage(data: data)
+		return await decodeImage(from: data)
 	}
 
 	/// The viewer is presented the moment the user taps a thumbnail, before the full-size

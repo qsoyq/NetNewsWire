@@ -1,18 +1,19 @@
 import Foundation
 import WebKit
 import UIKit
+import ImageIO
 import RSWeb
 
 @MainActor enum ArticleMediaThumbnails {
 	static let contentWorld = WKContentWorld.world(name: "NetNewsWireMediaThumbnails")
 
-	static var userScript: WKUserScript? {
+	static let userScript: WKUserScript? = {
 		guard let url = Bundle.main.url(forResource: "media_thumbnails", withExtension: "js"),
 			let source = try? String(contentsOf: url, encoding: .utf8) else {
 			return nil
 		}
 		return WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: contentWorld)
-	}
+	}()
 
 	/// The stylesheet is parsed before the body, so media never paints at its original size.
 	/// The isolated script consumes the initial configuration at document end.
@@ -68,30 +69,33 @@ import RSWeb
 		guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
 			return nil
 		}
-		guard let data = try? await Downloader.shared.download(url, userAgentStyle: .browser).data, !data.isEmpty else {
-			return nil
-		}
-		guard let image = UIImage(data: data) else {
+		var request = URLRequest(url: url)
+		request.cachePolicy = .reloadIgnoringLocalCacheData
+		guard let data = try? await Downloader.shared.download(request, userAgentStyle: .browser).data, !data.isEmpty else {
 			return nil
 		}
 		let scale = max(1, min(3, UIScreen.main.scale))
-		let target = CGSize(width: 112 * scale, height: 88 * scale)
-		let thumbnail = await image.byPreparingThumbnail(ofSize: aspectFillSize(image.size, in: target)) ?? image
-		guard let jpeg = thumbnail.jpegData(compressionQuality: 0.8) else {
+		let maxPixelSize = Int(ceil(max(112, 88) * scale))
+		return await Self.encodeThumbnailDataURL(from: data, maxPixelSize: maxPixelSize)
+	}
+
+	@concurrent private static func encodeThumbnailDataURL(from data: Data, maxPixelSize: Int) async -> String? {
+		guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+			return nil
+		}
+		let options: [CFString: Any] = [
+			kCGImageSourceCreateThumbnailFromImageAlways: true,
+			kCGImageSourceCreateThumbnailWithTransform: true,
+			kCGImageSourceShouldCacheImmediately: true,
+			kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+		]
+		guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+			return nil
+		}
+		guard let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.8) else {
 			return nil
 		}
 		return "data:image/jpeg;base64," + jpeg.base64EncodedString()
-	}
-
-	private static func aspectFillSize(_ size: CGSize, in target: CGSize) -> CGSize {
-		guard size.width > 0, size.height > 0 else {
-			return target
-		}
-		let ratio = max(target.width / size.width, target.height / size.height)
-		guard ratio < 1 else {
-			return size
-		}
-		return CGSize(width: size.width * ratio, height: size.height * ratio)
 	}
 
 	static func deliverFallback(_ dataURL: String?, for url: String, in webView: WKWebView) {

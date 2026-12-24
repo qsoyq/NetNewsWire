@@ -154,8 +154,24 @@ import Account
 
 private extension ArticleRenderer {
 
+	private struct CSSCacheKey: Hashable {
+		let themeName: String
+		let themePath: String
+		let fontSize: String
+	}
+
+	private static var renderedCSSCache = [CSSCacheKey: String]()
+	private static var templateDateKeysCache = [String: Set<String>]()
+
+	private static let allDateSubstitutionKeys: [String] = [
+		"datetime_long", "datetime_medium", "datetime_short",
+		"date_long", "date_medium", "date_short",
+		"time_long", "time_medium", "time_short"
+	]
+
 	private var articleHTML: String {
-		return try! MacroProcessor.renderedText(withTemplate: template(), substitutions: articleSubstitutions())
+		let activeTemplate = template()
+		return try! MacroProcessor.renderedText(withTemplate: activeTemplate, substitutions: articleSubstitutions(for: activeTemplate))
 	}
 
 	private var multipleSelectionHTML: String {
@@ -178,7 +194,36 @@ private extension ArticleRenderer {
 	}
 
 	private var articleCSS: String {
-		return try! MacroProcessor.renderedText(withTemplate: styleString(), substitutions: styleSubstitutions())
+		let substitutions = styleSubstitutions()
+		let cacheKey = CSSCacheKey(
+			themeName: articleTheme.name,
+			themePath: articleTheme.url?.path ?? "",
+			fontSize: substitutions["font-size"] ?? ""
+		)
+		if let cached = Self.renderedCSSCache[cacheKey] {
+			return cached
+		}
+		let rendered = try! MacroProcessor.renderedText(withTemplate: styleString(), substitutions: substitutions)
+		if Self.renderedCSSCache.count >= 16 {
+			Self.renderedCSSCache.removeAll(keepingCapacity: true)
+		}
+		Self.renderedCSSCache[cacheKey] = rendered
+		return rendered
+	}
+
+	private static func dateKeysUsed(in template: String) -> Set<String> {
+		if let cached = templateDateKeysCache[template] {
+			return cached
+		}
+		var used = Set<String>()
+		for key in allDateSubstitutionKeys where template.contains("[[\(key)]]") {
+			used.insert(key)
+		}
+		if templateDateKeysCache.count >= 16 {
+			templateDateKeysCache.removeAll(keepingCapacity: true)
+		}
+		templateDateKeysCache[template] = used
+		return used
 	}
 
 	static var defaultStyleSheet: String = {
@@ -201,7 +246,7 @@ private extension ArticleRenderer {
 		return articleTheme.template ?? ArticleRenderer.defaultTemplate
 	}
 
-	func articleSubstitutions() -> [String: String] {
+	func articleSubstitutions(for activeTemplate: String) -> [String: String] {
 		var d = [String: String]()
 
 		guard let article = article else {
@@ -248,16 +293,36 @@ private extension ArticleRenderer {
 
 		d["byline"] = byline()
 
+		// Format only the date/time placeholders actually referenced by the active theme template.
 		let datePublished = article.logicalDatePublished
-		d["datetime_long"] = Self.longDateTimeFormatter.string(from: datePublished)
-		d["datetime_medium"] = Self.mediumDateTimeFormatter.string(from: datePublished)
-		d["datetime_short"] = Self.shortDateTimeFormatter.string(from: datePublished)
-		d["date_long"] = Self.longDateFormatter.string(from: datePublished)
-		d["date_medium"] = Self.mediumDateFormatter.string(from: datePublished)
-		d["date_short"] = Self.shortDateFormatter.string(from: datePublished)
-		d["time_long"] = Self.longTimeFormatter.string(from: datePublished)
-		d["time_medium"] = Self.mediumTimeFormatter.string(from: datePublished)
-		d["time_short"] = Self.shortTimeFormatter.string(from: datePublished)
+		let usedDateKeys = Self.dateKeysUsed(in: activeTemplate)
+		if usedDateKeys.contains("datetime_long") {
+			d["datetime_long"] = Self.longDateTimeFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("datetime_medium") {
+			d["datetime_medium"] = Self.mediumDateTimeFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("datetime_short") {
+			d["datetime_short"] = Self.shortDateTimeFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("date_long") {
+			d["date_long"] = Self.longDateFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("date_medium") {
+			d["date_medium"] = Self.mediumDateFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("date_short") {
+			d["date_short"] = Self.shortDateFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("time_long") {
+			d["time_long"] = Self.longTimeFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("time_medium") {
+			d["time_medium"] = Self.mediumTimeFormatter.string(from: datePublished)
+		}
+		if usedDateKeys.contains("time_short") {
+			d["time_short"] = Self.shortTimeFormatter.string(from: datePublished)
+		}
 
 		return d
 	}

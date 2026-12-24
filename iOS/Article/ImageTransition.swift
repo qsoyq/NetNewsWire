@@ -86,6 +86,7 @@ final class ImageTransition: NSObject, UIViewControllerAnimatedTransitioning {
 		// The presenting animation removed the destination view from the window,
 		// so it must be restored on every path out of here.
 		guard let toView = transitionContext.view(forKey: .to) else {
+			originImage = nil
 			transitionContext.completeTransition(false)
 			return
 		}
@@ -97,6 +98,7 @@ final class ImageTransition: NSObject, UIViewControllerAnimatedTransitioning {
 			}, completion: { _ in
 				fromView.removeFromSuperview()
 				fromView.alpha = 1
+				self.originImage = nil
 				transitionContext.completeTransition(true)
 			})
 			return
@@ -105,6 +107,7 @@ final class ImageTransition: NSObject, UIViewControllerAnimatedTransitioning {
 		guard let imageController = imageViewController(forKey: .from, in: transitionContext),
 			  let fromView = transitionContext.view(forKey: .from),
 			  let window = fromView.window else {
+			originImage = nil
 			transitionContext.containerView.addSubview(toView)
 			transitionContext.completeTransition(true)
 			return
@@ -137,6 +140,7 @@ final class ImageTransition: NSObject, UIViewControllerAnimatedTransitioning {
 			animations: {
 				imageView.frame = self.originFrame
 			}, completion: { _ in
+				self.originImage = nil
 				if let controller = self.webViewController {
 					controller.showClickedImage {
 						DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
