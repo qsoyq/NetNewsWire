@@ -33,6 +33,7 @@ public typealias DownloadCallback = @MainActor (DownloadResponse, Error?) -> Swi
 		sessionConfiguration.httpCookieAcceptPolicy = .never
 		sessionConfiguration.httpMaximumConnectionsPerHost = 1
 		sessionConfiguration.httpCookieStorage = nil
+		sessionConfiguration.urlCache = nil
 
 		if let userAgentHeaders = UserAgent.headers() {
 			sessionConfiguration.httpAdditionalHeaders = userAgentHeaders
@@ -117,7 +118,7 @@ private extension Downloader {
 	func startDownload(_ urlRequest: URLRequest, userAgentStyle: UserAgentStyle) {
 		guard let url = urlRequest.url else { return }
 		activeDownloadCount += 1
-		let isCacheableRequest = urlRequest.httpMethod == HTTPMethod.get
+		let isCacheableRequest = urlRequest.httpMethod == HTTPMethod.get && urlRequest.cachePolicy != .reloadIgnoringLocalCacheData
 		var urlRequestToUse = urlRequest
 		switch userAgentStyle {
 		case .feed:

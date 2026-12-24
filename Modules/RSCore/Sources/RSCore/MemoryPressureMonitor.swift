@@ -5,13 +5,11 @@
 //  Created by Brent Simmons on 3/7/26.
 //
 
-#if os(macOS)
-
 import Foundation
 import Dispatch
 
-/// Observes GCD memory pressure events on macOS.
-/// Posts `.lowMemory` on warn or critical.
+/// Observes GCD memory pressure events on macOS and iOS.
+/// Posts `.lowMemory` on warning or critical memory pressure before Jetsam kills the process.
 public final class MemoryPressureMonitor: Sendable {
 	public static let shared = MemoryPressureMonitor()
 
@@ -28,5 +26,3 @@ public final class MemoryPressureMonitor: Sendable {
 		source.activate()
 	}
 }
-
-#endif

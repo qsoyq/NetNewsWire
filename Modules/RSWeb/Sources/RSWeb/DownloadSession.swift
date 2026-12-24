@@ -70,6 +70,13 @@ struct HTTP4xxResponse {
 		super.init()
 
 		urlSession = makeURLSession()
+
+		NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryOrBackground(_:)), name: .lowMemory, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryOrBackground(_:)), name: .appDidGoToBackground, object: nil)
+	}
+
+	@objc private func handleMemoryOrBackground(_ notification: Notification) {
+		redirectCache.removeAll()
 	}
 
 	/// Invalidate the session and build a new one, discarding pooled connections,
@@ -332,6 +339,9 @@ private extension DownloadSession {
 	func cacheRedirect(_ oldURL: URL, _ newURL: URL) {
 		if urlStringIsDisallowedRedirect(newURL.absoluteString) {
 			return
+		}
+		if redirectCache.count >= 500 {
+			redirectCache.removeAll(keepingCapacity: true)
 		}
 		redirectCache[oldURL] = newURL
 	}

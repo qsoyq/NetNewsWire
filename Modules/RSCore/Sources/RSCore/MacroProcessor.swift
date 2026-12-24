@@ -56,6 +56,8 @@ nonisolated private extension MacroProcessor {
 
 	func processMacros() -> String {
 		var result = String()
+		let substitutionBytes = substitutions.values.reduce(0) { $0 + $1.utf8.count }
+		result.reserveCapacity(template.utf8.count + substitutionBytes)
 
 		var index = template.startIndex
 
