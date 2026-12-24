@@ -21,19 +21,30 @@ enum VideoCacheHTMLRewriter {
 	/// Rewrites `<img>` src URLs to use the video cache scheme when cached.
 	/// Uncached image URLs are returned for background downloading.
 	static func rewriteImagesForCaching(_ html: String) -> (html: String, uncachedImageURLs: [String]) {
-		var result = html
+		guard html.range(of: "<img", options: .caseInsensitive) != nil else {
+			return (html, [])
+		}
 		var uncachedImageURLs: [String] = []
-		result = rewriteTag(in: result, tag: "img", onlyIfCached: true, uncachedURLs: &uncachedImageURLs)
+		let result = rewriteTag(in: html, regex: imgRegex, onlyIfCached: true, uncachedURLs: &uncachedImageURLs)
 		return (result, uncachedImageURLs)
 	}
 
 	static func rewriteForCaching(_ html: String) -> (html: String, uncachedVideoURLs: [String]) {
+		let hasVideo = html.range(of: "<video", options: .caseInsensitive) != nil
+		let hasSource = html.range(of: "<source", options: .caseInsensitive) != nil
+		guard hasVideo || hasSource else {
+			return (html, [])
+		}
 		var result = html
 		var uncachedVideoURLs: [String] = []
 
 		// <video>/<source>: only rewrite when cached
-		result = rewriteTag(in: result, tag: "video", onlyIfCached: true, uncachedURLs: &uncachedVideoURLs)
-		result = rewriteTag(in: result, tag: "source", onlyIfCached: true, uncachedURLs: &uncachedVideoURLs)
+		if hasVideo {
+			result = rewriteTag(in: result, regex: videoRegex, onlyIfCached: true, uncachedURLs: &uncachedVideoURLs)
+		}
+		if hasSource {
+			result = rewriteTag(in: result, regex: sourceRegex, onlyIfCached: true, uncachedURLs: &uncachedVideoURLs)
+		}
 
 		return (result, uncachedVideoURLs)
 	}
@@ -41,10 +52,12 @@ enum VideoCacheHTMLRewriter {
 
 private extension VideoCacheHTMLRewriter {
 
-	static func rewriteTag(in html: String, tag: String, onlyIfCached: Bool, uncachedURLs: inout [String]) -> String {
-		let pattern = "(<\(tag)\\b[^>]*?\\bsrc\\s*=\\s*\")([^\"]+)(\")"
+	static let imgRegex = try? NSRegularExpression(pattern: "(<img\\b[^>]*?\\bsrc\\s*=\\s*\")([^\"]+)(\")", options: .caseInsensitive)
+	static let videoRegex = try? NSRegularExpression(pattern: "(<video\\b[^>]*?\\bsrc\\s*=\\s*\")([^\"]+)(\")", options: .caseInsensitive)
+	static let sourceRegex = try? NSRegularExpression(pattern: "(<source\\b[^>]*?\\bsrc\\s*=\\s*\")([^\"]+)(\")", options: .caseInsensitive)
 
-		guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+	static func rewriteTag(in html: String, regex: NSRegularExpression?, onlyIfCached: Bool, uncachedURLs: inout [String]) -> String {
+		guard let regex else {
 			return html
 		}
 

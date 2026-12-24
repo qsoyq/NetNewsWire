@@ -17,69 +17,149 @@ final class VideoCacheSchemeHandler: NSObject, WKURLSchemeHandler {
 
 	private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier!, category: "VideoCacheSchemeHandler")
 
-	/// Don't accumulate (and cache) items larger than 50 MB to prevent OOM.
+	/// Don't cache items larger than 50 MB.
 	nonisolated private static let maxCacheItemSize = 50 * 1024 * 1024
 
-	/// Tracks URLs currently being downloaded in the background to avoid duplicates.
-	nonisolated private static let pendingDownloads = OSAllocatedUnfairLock(initialState: Set<String>())
+	/// Stream cached files in 512 KB chunks so Range/full reads never spike memory or block Main Thread.
+	nonisolated private static let fileReadChunkSize = 512 * 1024
 
-	/// Downloads video URLs in the background and caches them for future use.
-	/// Called for `<video>`/`<source>` URLs that are not yet cached — the video
-	/// plays via normal HTTP on this visit, and will be served from cache next time.
+	/// Dedicated bounded background prefetch state (at most 2 concurrent downloads).
+	private struct PrefetchState: @unchecked Sendable {
+		var pendingURLs = Set<String>()
+		var queue = [String]()
+		var activeTasks = [String: URLSessionDownloadTask]()
+	}
+
+	nonisolated private static let maxConcurrentPrefetches = 2
+	nonisolated private static let prefetchState = OSAllocatedUnfairLock(initialState: PrefetchState())
+
+	nonisolated private static let prefetchSession: URLSession = {
+		let config = URLSessionConfiguration.ephemeral
+		config.urlCache = nil
+		config.requestCachePolicy = .reloadIgnoringLocalCacheData
+		config.timeoutIntervalForRequest = 30
+		config.timeoutIntervalForResource = 60
+		config.httpMaximumConnectionsPerHost = 2
+		return URLSession(configuration: config)
+	}()
+
+	/// Downloads media URLs in the background (bounded concurrency) and moves temp files directly into VideoCacheDatabase without reading them into RAM.
 	nonisolated static func cacheURLsInBackground(_ urls: [String]) {
-		for urlString in urls {
-			let shouldStart = pendingDownloads.withLock { pending -> Bool in
-				guard !pending.contains(urlString) else { return false }
-				_ = pending.insert(urlString)
-				return true
+		guard !urls.isEmpty else {
+			return
+		}
+
+		let urlsToStart: [String] = prefetchState.withLock { state in
+			for urlString in urls {
+				guard !state.pendingURLs.contains(urlString),
+					  !VideoCacheDatabase.shared.hasCachedData(for: urlString) else {
+					continue
+				}
+				state.pendingURLs.insert(urlString)
+				state.queue.append(urlString)
 			}
-			guard shouldStart else { continue }
+			return dequeueNextPrefetchesLocked(&state)
+		}
 
-			if VideoCacheDatabase.shared.hasCachedData(for: urlString) {
-				pendingDownloads.withLock { _ = $0.remove(urlString) }
-				continue
+		for urlString in urlsToStart {
+			startPrefetchDownload(urlString)
+		}
+	}
+
+	/// Cancels queued and in-flight background prefetch downloads (e.g. on backgrounding or low memory).
+	nonisolated static func cancelBackgroundPrefetches() {
+		let tasksToCancel: [URLSessionDownloadTask] = prefetchState.withLock { state in
+			let tasks = Array(state.activeTasks.values)
+			state.activeTasks.removeAll()
+			state.queue.removeAll()
+			state.pendingURLs.removeAll()
+			return tasks
+		}
+		for task in tasksToCancel {
+			task.cancel()
+		}
+	}
+
+	nonisolated private static func dequeueNextPrefetchesLocked(_ state: inout PrefetchState) -> [String] {
+		var result = [String]()
+		while state.activeTasks.count + result.count < maxConcurrentPrefetches, !state.queue.isEmpty {
+			result.append(state.queue.removeFirst())
+		}
+		return result
+	}
+
+	nonisolated private static func startPrefetchDownload(_ urlString: String) {
+		guard let url = URL(string: urlString) else {
+			finishPrefetch(urlString)
+			return
+		}
+
+		if VideoCacheDatabase.shared.hasCachedData(for: urlString) {
+			finishPrefetch(urlString)
+			return
+		}
+
+		let task = prefetchSession.downloadTask(with: url) { tempURL, response, error in
+			defer { finishPrefetch(urlString) }
+
+			guard let tempURL, error == nil,
+				  let httpResponse = response as? HTTPURLResponse,
+				  httpResponse.statusCode == 200 else {
+				return
 			}
 
-			guard let url = URL(string: urlString) else {
-				pendingDownloads.withLock { _ = $0.remove(urlString) }
-				continue
+			guard let attrs = try? FileManager.default.attributesOfItem(atPath: tempURL.path),
+				  let fileSize = attrs[.size] as? Int,
+				  fileSize > 0,
+				  fileSize <= maxCacheItemSize else {
+				return
 			}
 
-			URLSession.shared.downloadTask(with: url) { tempURL, response, error in
-				defer { pendingDownloads.withLock { _ = $0.remove(urlString) } }
+			let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+			// Move temp file directly into VideoCacheMedia — zero RAM allocation!
+			VideoCacheDatabase.shared.cacheFile(url: urlString, from: tempURL, contentType: contentType, byteSize: fileSize)
+		}
 
-				guard let tempURL, error == nil,
-					  let httpResponse = response as? HTTPURLResponse,
-					  httpResponse.statusCode == 200 else { return }
+		let shouldResume = prefetchState.withLock { state -> Bool in
+			guard state.pendingURLs.contains(urlString) else {
+				return false
+			}
+			state.activeTasks[urlString] = task
+			return true
+		}
 
-				// Check file size before reading into memory
-				guard let attrs = try? FileManager.default.attributesOfItem(atPath: tempURL.path),
-					  let fileSize = attrs[.size] as? Int,
-					  fileSize <= maxCacheItemSize else { return }
+		if shouldResume {
+			task.resume()
+		} else {
+			task.cancel()
+		}
+	}
 
-				guard let data = try? Data(contentsOf: tempURL) else { return }
-
-				let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-				VideoCacheDatabase.shared.cacheData(url: urlString, data: data, contentType: contentType)
-			}.resume()
+	nonisolated private static func finishPrefetch(_ urlString: String) {
+		let nextURLs: [String] = prefetchState.withLock { state in
+			state.activeTasks.removeValue(forKey: urlString)
+			state.pendingURLs.remove(urlString)
+			return dequeueNextPrefetchesLocked(&state)
+		}
+		for nextURL in nextURLs {
+			startPrefetchDownload(nextURL)
 		}
 	}
 
 	private lazy var session: URLSession = {
 		let config = URLSessionConfiguration.ephemeral
+		config.urlCache = nil
 		config.timeoutIntervalForRequest = 30
 		return URLSession(configuration: config, delegate: self, delegateQueue: nil)
 	}()
+
+	private let fileReadQueue = DispatchQueue(label: "com.ranchero.NetNewsWire.VideoCacheSchemeRead", qos: .userInitiated, attributes: .concurrent)
 
 	/// Maps URLSessionTask.taskIdentifier → StreamContext.
 	private let activeStreams = OSAllocatedUnfairLock(initialState: [Int: StreamContext]())
 
 	/// Tracks scheme tasks that have NOT been stopped yet.
-	/// Used to guard all calls to WKURLSchemeTask methods.
-	/// All WKURLSchemeTask calls MUST happen on the main thread inside
-	/// a block that first checks this set — this avoids both the
-	/// "calling a stopped task" crash and potential deadlocks from
-	/// calling WKWebView APIs under a lock.
+	/// All WKURLSchemeTask calls MUST happen on the main thread inside a block that checks this set.
 	private let activeSchemeTasks = OSAllocatedUnfairLock(initialState: Set<ObjectIdentifier>())
 
 	func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
@@ -94,15 +174,59 @@ final class VideoCacheSchemeHandler: NSObject, WKURLSchemeHandler {
 		let schemeTaskID = ObjectIdentifier(urlSchemeTask as AnyObject)
 		activeSchemeTasks.withLock { _ = $0.insert(schemeTaskID) }
 
-		// Cache hit — serve from SQLite with Range support
-		if let cached = VideoCacheDatabase.shared.cachedData(for: originalURLString) {
-			serveCachedData(cached, for: originalURL, urlSchemeTask: urlSchemeTask, schemeTaskID: schemeTaskID, rangeHeader: urlSchemeTask.request.value(forHTTPHeaderField: "Range"))
+		let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
+
+		// Fast O(1) RAM check: if cached, stream from disk off the Main Thread.
+		if VideoCacheDatabase.shared.hasCachedData(for: originalURLString) {
+			let wrappedTask = UncheckedSendableTask(task: urlSchemeTask)
+			fileReadQueue.async { [weak self] in
+				guard let self else { return }
+				if let entry = VideoCacheDatabase.shared.cachedFileEntry(for: originalURLString) {
+					self.streamCachedFile(entry, for: originalURL, wrappedTask: wrappedTask, schemeTaskID: schemeTaskID, rangeHeader: rangeHeader)
+				} else {
+					// Backing file was purged — fall back to upstream on Main Thread if still active.
+					DispatchQueue.main.async {
+						let isActive = self.activeSchemeTasks.withLock { $0.contains(schemeTaskID) }
+						guard isActive else { return }
+						self.startUpstreamRequest(originalURL: originalURL, originalURLString: originalURLString, urlSchemeTask: wrappedTask.task, schemeTaskID: schemeTaskID, rangeHeader: rangeHeader)
+					}
+				}
+			}
 			return
 		}
 
-		// Cache miss — forward to upstream, including Range header if present
+		startUpstreamRequest(originalURL: originalURL, originalURLString: originalURLString, urlSchemeTask: urlSchemeTask, schemeTaskID: schemeTaskID, rangeHeader: rangeHeader)
+	}
+
+	func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+		let schemeTaskID = ObjectIdentifier(urlSchemeTask as AnyObject)
+
+		// Remove from active set — pending dispatches and chunk reads check and abort immediately.
+		activeSchemeTasks.withLock { _ = $0.remove(schemeTaskID) }
+
+		// Cancel the associated URLSession task and clean up any temp cache file.
+		let stoppedContext: StreamContext? = activeStreams.withLock { streams in
+			for (taskID, context) in streams where context.schemeTaskID == schemeTaskID {
+				context.sessionTask?.cancel()
+				return streams.removeValue(forKey: taskID)
+			}
+			return nil
+		}
+		stoppedContext?.discardTempFile()
+	}
+}
+
+// MARK: - Cache Hit Streaming & Upstream Fallback
+
+private extension VideoCacheSchemeHandler {
+
+	struct UncheckedSendableTask: @unchecked Sendable {
+		let task: WKURLSchemeTask
+	}
+
+	func startUpstreamRequest(originalURL: URL, originalURLString: String, urlSchemeTask: WKURLSchemeTask, schemeTaskID: ObjectIdentifier, rangeHeader: String?) {
 		var request = URLRequest(url: originalURL)
-		if let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range") {
+		if let rangeHeader {
 			request.setValue(rangeHeader, forHTTPHeaderField: "Range")
 		}
 
@@ -114,80 +238,126 @@ final class VideoCacheSchemeHandler: NSObject, WKURLSchemeHandler {
 		dataTask.resume()
 	}
 
-	func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
-		let schemeTaskID = ObjectIdentifier(urlSchemeTask as AnyObject)
-
-		// Remove from active set — pending main-thread dispatches will check and skip
-		activeSchemeTasks.withLock { _ = $0.remove(schemeTaskID) }
-
-		// Cancel the associated URLSession task and clean up
-		activeStreams.withLock { streams in
-			for (taskID, context) in streams where context.schemeTaskID == schemeTaskID {
-				context.sessionTask?.cancel()
-				_ = streams.removeValue(forKey: taskID)
-				break
-			}
+	/// Runs on `fileReadQueue`; streams the requested byte range in 512 KB chunks without blocking Main Thread or loading full media into RAM.
+	nonisolated func streamCachedFile(_ entry: VideoCacheDatabase.CachedFileEntry, for url: URL, wrappedTask: UncheckedSendableTask, schemeTaskID: ObjectIdentifier, rangeHeader: String?) {
+		guard activeSchemeTasks.withLock({ $0.contains(schemeTaskID) }) else {
+			return
 		}
-	}
-}
 
-// MARK: - Cache Hit Serving
-
-private extension VideoCacheSchemeHandler {
-
-	/// Called synchronously on main thread from `start`.
-	/// `stop` cannot interleave during `start`, so no guard needed.
-	func serveCachedData(_ cached: (data: Data, contentType: String), for url: URL, urlSchemeTask: WKURLSchemeTask, schemeTaskID: ObjectIdentifier, rangeHeader: String?) {
-
-		let responseData: Data
+		let totalLength = entry.byteSize
+		let byteRange: Range<Int>
+		let statusCode: Int
 		var headerFields: [String: String]
-		var statusCode = 200
 
-		if let rangeHeader, let range = Self.parseRangeHeader(rangeHeader, totalLength: cached.data.count) {
-			responseData = cached.data[range]
+		if let rangeHeader, let parsedRange = Self.parseRangeHeader(rangeHeader, totalLength: totalLength) {
+			byteRange = parsedRange
 			statusCode = 206
 			headerFields = [
-				"Content-Type": cached.contentType,
-				"Content-Length": "\(responseData.count)",
-				"Content-Range": "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(cached.data.count)",
+				"Content-Type": entry.contentType,
+				"Content-Length": "\(parsedRange.count)",
+				"Content-Range": "bytes \(parsedRange.lowerBound)-\(parsedRange.upperBound - 1)/\(totalLength)",
 				"Accept-Ranges": "bytes",
 				"Cache-Control": "max-age=31536000"
 			]
 		} else {
-			responseData = cached.data
+			byteRange = 0..<totalLength
+			statusCode = 200
 			headerFields = [
-				"Content-Type": cached.contentType,
-				"Content-Length": "\(responseData.count)",
+				"Content-Type": entry.contentType,
+				"Content-Length": "\(totalLength)",
 				"Accept-Ranges": "bytes",
 				"Cache-Control": "max-age=31536000"
 			]
 		}
 
 		guard let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: headerFields) else {
+			finishSchemeTask(wrappedTask, schemeTaskID: schemeTaskID, error: URLError(.cannotDecodeRawData))
 			return
 		}
 
-		urlSchemeTask.didReceive(response)
-		urlSchemeTask.didReceive(responseData)
-		urlSchemeTask.didFinish()
-		activeSchemeTasks.withLock { _ = $0.remove(schemeTaskID) }
+		let fileHandle: FileHandle
+		do {
+			fileHandle = try FileHandle(forReadingFrom: entry.fileURL)
+			if byteRange.lowerBound > 0 {
+				try fileHandle.seek(toOffset: UInt64(byteRange.lowerBound))
+			}
+		} catch {
+			finishSchemeTask(wrappedTask, schemeTaskID: schemeTaskID, error: error)
+			return
+		}
+		defer { try? fileHandle.close() }
+
+		let schemeTasks = self.activeSchemeTasks
+		DispatchQueue.main.async {
+			guard schemeTasks.withLock({ $0.contains(schemeTaskID) }) else { return }
+			wrappedTask.task.didReceive(response)
+		}
+
+		var remaining = byteRange.count
+		while remaining > 0 {
+			guard schemeTasks.withLock({ $0.contains(schemeTaskID) }) else {
+				return
+			}
+
+			let toRead = min(remaining, Self.fileReadChunkSize)
+			let chunk: Data?
+			do {
+				chunk = try fileHandle.read(upToCount: toRead)
+			} catch {
+				finishSchemeTask(wrappedTask, schemeTaskID: schemeTaskID, error: error)
+				return
+			}
+
+			guard let chunk, !chunk.isEmpty else {
+				break
+			}
+			remaining -= chunk.count
+
+			DispatchQueue.main.async {
+				guard schemeTasks.withLock({ $0.contains(schemeTaskID) }) else { return }
+				wrappedTask.task.didReceive(chunk)
+			}
+		}
+
+		finishSchemeTask(wrappedTask, schemeTaskID: schemeTaskID, error: nil)
+	}
+
+	nonisolated func finishSchemeTask(_ wrappedTask: UncheckedSendableTask, schemeTaskID: ObjectIdentifier, error: (any Error)?) {
+		let schemeTasks = self.activeSchemeTasks
+		let sendableError = error.map { UncheckedSendableError(error: $0) }
+		DispatchQueue.main.async {
+			let shouldFinish = schemeTasks.withLock { tasks -> Bool in
+				guard tasks.contains(schemeTaskID) else { return false }
+				_ = tasks.remove(schemeTaskID)
+				return true
+			}
+			guard shouldFinish else { return }
+			if let sendableError {
+				wrappedTask.task.didFailWithError(sendableError.error)
+			} else {
+				wrappedTask.task.didFinish()
+			}
+		}
+	}
+
+	struct UncheckedSendableError: @unchecked Sendable {
+		let error: any Error
 	}
 
 	/// Parses a Range header like "bytes=0-", "bytes=100-200", or "bytes=-500".
 	nonisolated static func parseRangeHeader(_ header: String, totalLength: Int) -> Range<Int>? {
-		guard header.hasPrefix("bytes=") else { return nil }
+		guard header.hasPrefix("bytes="), totalLength > 0 else { return nil }
 		let spec = String(header.dropFirst(6))
 		let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
 		guard parts.count == 2 else { return nil }
 
 		if parts[0].isEmpty {
-			// Suffix range: bytes=-N
-			guard let suffix = Int(parts[1]) else { return nil }
+			guard let suffix = Int(parts[1]), suffix > 0 else { return nil }
 			let start = max(0, totalLength - suffix)
 			return start..<totalLength
 		}
 
-		guard let start = Int(parts[0]) else { return nil }
+		guard let start = Int(parts[0]), start >= 0 else { return nil }
 		let end: Int
 		if parts[1].isEmpty {
 			end = totalLength - 1
@@ -222,17 +392,71 @@ private extension VideoCacheSchemeHandler {
 		let originalURL: URL
 		let originalURLString: String
 		var sessionTask: URLSessionTask?
-		var accumulatedData = Data()
 		var contentType = "application/octet-stream"
 		var upstreamStatusCode = 200
 		var canCache = false
 		var completionError: (any Error)?
+
+		private var tempFileURL: URL?
+		private var tempFileHandle: FileHandle?
+		private(set) var writtenBytes = 0
 
 		init(urlSchemeTask: WKURLSchemeTask, schemeTaskID: ObjectIdentifier, originalURL: URL, originalURLString: String) {
 			self.urlSchemeTask = urlSchemeTask
 			self.schemeTaskID = schemeTaskID
 			self.originalURL = originalURL
 			self.originalURLString = originalURLString
+		}
+
+		deinit {
+			discardTempFile()
+		}
+
+		func prepareTempFile() {
+			let url = FileManager.default.temporaryDirectory
+				.appendingPathComponent("nnw-vcache-\(UUID().uuidString)")
+			guard FileManager.default.createFile(atPath: url.path, contents: nil),
+				  let handle = try? FileHandle(forWritingTo: url) else {
+				canCache = false
+				return
+			}
+			tempFileURL = url
+			tempFileHandle = handle
+			writtenBytes = 0
+		}
+
+		func appendToTempFile(_ data: Data) -> Bool {
+			guard let handle = tempFileHandle else {
+				return false
+			}
+			do {
+				try handle.write(contentsOf: data)
+				writtenBytes += data.count
+				return true
+			} catch {
+				discardTempFile()
+				return false
+			}
+		}
+
+		func finalizeTempFile() -> (url: URL, byteSize: Int)? {
+			guard let url = tempFileURL else {
+				return nil
+			}
+			try? tempFileHandle?.close()
+			tempFileHandle = nil
+			tempFileURL = nil
+			return (url, writtenBytes)
+		}
+
+		func discardTempFile() {
+			try? tempFileHandle?.close()
+			tempFileHandle = nil
+			if let url = tempFileURL {
+				try? FileManager.default.removeItem(at: url)
+				tempFileURL = nil
+			}
+			writtenBytes = 0
 		}
 	}
 }
@@ -241,8 +465,6 @@ private extension VideoCacheSchemeHandler {
 //
 // IMPORTANT: All WKURLSchemeTask method calls (didReceive, didFinish,
 // didFailWithError) MUST be dispatched to the main thread.
-// Calling them from URLSession's background delegate queue can deadlock
-// with the main thread (which calls stop under the same lock).
 
 extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 
@@ -263,8 +485,6 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 		context.contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
 		context.upstreamStatusCode = httpResponse.statusCode
 
-		// Determine if this response contains the complete file (cacheable).
-		// 200 → full file. 206 with Content-Range covering 0..total → also full file.
 		if httpResponse.statusCode == 200 {
 			context.canCache = true
 		} else if httpResponse.statusCode == 206,
@@ -273,7 +493,6 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 			context.canCache = true
 		}
 
-		// Skip caching if Content-Length exceeds the per-item size limit
 		if context.canCache,
 		   let contentLengthStr = httpResponse.value(forHTTPHeaderField: "Content-Length"),
 		   let contentLength = Int(contentLengthStr),
@@ -281,7 +500,10 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 			context.canCache = false
 		}
 
-		// Build response headers to forward
+		if context.canCache {
+			context.prepareTempFile()
+		}
+
 		var headerFields = [
 			"Content-Type": context.contentType,
 			"Accept-Ranges": "bytes",
@@ -294,7 +516,6 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 			headerFields["Content-Range"] = contentRange
 		}
 
-		// Use the original URL (not possibly-redirected response.url)
 		let forwardResponse = HTTPURLResponse(url: context.originalURL, statusCode: httpResponse.statusCode, httpVersion: nil, headerFields: headerFields)
 
 		if let forwardResponse {
@@ -315,13 +536,11 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 
 		guard let context else { return }
 
-		// Accumulate data only when the response covers the full file
+		// Stream directly to temp file on disk — zero in-memory accumulation.
 		if context.canCache {
-			context.accumulatedData.append(data)
-			// Stop accumulating if we exceed the size limit (e.g. chunked response with no Content-Length)
-			if context.accumulatedData.count > Self.maxCacheItemSize {
+			if context.writtenBytes + data.count > Self.maxCacheItemSize || !context.appendToTempFile(data) {
 				context.canCache = false
-				context.accumulatedData = Data()
+				context.discardTempFile()
 			}
 		}
 
@@ -339,7 +558,6 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 
 		guard let context else { return }
 
-		// Store error in context to avoid capturing non-Sendable `any Error` in closure
 		context.completionError = error
 
 		let schemeTasks = self.activeSchemeTasks
@@ -358,13 +576,15 @@ extension VideoCacheSchemeHandler: URLSessionDataDelegate {
 			}
 		}
 
-		// Cache the complete file outside the main-thread dispatch
-		if error == nil && context.canCache {
-			VideoCacheDatabase.shared.cacheData(
+		if error == nil, context.canCache, let finalized = context.finalizeTempFile(), finalized.byteSize > 0 {
+			VideoCacheDatabase.shared.cacheFile(
 				url: context.originalURLString,
-				data: context.accumulatedData,
-				contentType: context.contentType
+				from: finalized.url,
+				contentType: context.contentType,
+				byteSize: finalized.byteSize
 			)
+		} else {
+			context.discardTempFile()
 		}
 	}
 }

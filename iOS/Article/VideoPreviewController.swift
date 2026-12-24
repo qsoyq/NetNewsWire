@@ -3,11 +3,13 @@ import Foundation
 
 @MainActor final class VideoPreviewController: NSObject {
 	static let contentWorld = WKContentWorld.world(name: "NetNewsWireVideoPreview")
-	static var userScript: WKUserScript? {
+	static let userScript: WKUserScript? = {
 		guard let url = Bundle.main.url(forResource: "video_preview", withExtension: "js"),
-			let source = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+			let source = try? String(contentsOf: url, encoding: .utf8) else {
+			return nil
+		}
 		return WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: contentWorld)
-	}
+	}()
 	struct Source: Decodable { let id: String; let url: String }
 	private weak var webView: WKWebView?
 	private var documentID = UUID().uuidString

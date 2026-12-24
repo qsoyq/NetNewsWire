@@ -12,6 +12,7 @@ import os
 import Articles
 import Account
 import ErrorLog
+import RSCore
 import RSWeb
 
 @MainActor
@@ -91,6 +92,8 @@ final class VideoPlayerManager: NSObject {
 	private var triedPiPLookahead = false
 	private var interruptionObserver: NSObjectProtocol?
 	private var settingsObserver: NSObjectProtocol?
+	private var lowMemoryObserver: NSObjectProtocol?
+	private var lastPiPAutoPlayNextVideo = AppDefaults.shared.pipAutoPlayNextVideo
 	private var ignoredPauseRequestID: Int?
 	private var playbackIntentVersion = 0
 
@@ -98,7 +101,15 @@ final class VideoPlayerManager: NSObject {
 		super.init()
 		settingsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
 			Task { @MainActor in
-				guard let self, !AppDefaults.shared.pipAutoPlayNextVideo else {
+				guard let self else {
+					return
+				}
+				let currentSetting = AppDefaults.shared.pipAutoPlayNextVideo
+				guard currentSetting != self.lastPiPAutoPlayNextVideo else {
+					return
+				}
+				self.lastPiPAutoPlayNextVideo = currentSetting
+				guard !currentSetting else {
 					return
 				}
 				if let item = self.player?.currentItem, self.pendingVideoEnd || self.pipReplacementStart != nil {
@@ -109,6 +120,19 @@ final class VideoPlayerManager: NSObject {
 				self.cancelPiPLookahead()
 				self.cancelPiPStartupCheck()
 				if self.pendingRetryDelay != nil { self.suspendRecovery(reason: "setting-disabled") }
+			}
+		}
+		lowMemoryObserver = NotificationCenter.default.addObserver(forName: .lowMemory, object: nil, queue: .main) { [weak self] _ in
+			Task { @MainActor in
+				guard let self else {
+					return
+				}
+				if !self.isPiPActive && self.playerViewController?.presentingViewController == nil {
+					self.cancelPiPLookahead()
+					self.player?.pause()
+					self.player?.replaceCurrentItem(with: nil)
+					self.player = nil
+				}
 			}
 		}
 		interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notification in
@@ -203,6 +227,7 @@ final class VideoPlayerManager: NSObject {
 		playbackURL = nil
 		player?.pause()
 		player?.replaceCurrentItem(with: nil)
+		player = nil
 		let stoppedController = removePlayerViewController()
 		stoppedController?.dismiss(animated: true)
 		removeEndObserver()
@@ -212,15 +237,11 @@ final class VideoPlayerManager: NSObject {
 
 	// MARK: - Video URL Extraction
 
+	private static let videoSrcRegex = try? NSRegularExpression(pattern: "<(?:video|source)\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+)\"", options: .caseInsensitive)
+
 	/// Extracts the first non-GIF <video> or <source> src HTTP URL from HTML.
 	static func extractFirstVideoURL(from html: String?) -> URL? {
-		guard let html else {
-			return nil
-		}
-
-		// Extract src from <video> and <source> tags
-		let srcPattern = "<(?:video|source)\\b[^>]*?\\bsrc\\s*=\\s*\"([^\"]+)\""
-		guard let srcRegex = try? NSRegularExpression(pattern: srcPattern, options: .caseInsensitive) else {
+		guard let html, let srcRegex = videoSrcRegex else {
 			return nil
 		}
 
@@ -1432,6 +1453,7 @@ final class VideoPlayerManager: NSObject {
 			completion?()
 			return
 		}
+		player = nil
 		// Clear the old session before dismissal can make the article visible again.
 		// Its completion may immediately start a new playback session.
 		guard let finishedController = removePlayerViewController(), finishedController.presentingViewController != nil else {

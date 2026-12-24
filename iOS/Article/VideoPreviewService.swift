@@ -112,12 +112,19 @@ actor VideoPreviewService {
 	@concurrent static func generatePreview(for url: URL, timeout: Duration = .seconds(30)) async throws -> Data {
 		var temporaryFile: URL?
 		var assetURL = url
-		// Reuse an existing full-video cache without initiating a full download.
-		if let cached = VideoCacheDatabase.shared.cachedData(for: url.absoluteString) {
-			let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
-			try cached.data.write(to: file, options: .atomic)
-			temporaryFile = file
-			assetURL = file
+		// Reuse an existing cached video file directly without copying it into RAM or a temp file.
+		if let entry = VideoCacheDatabase.shared.cachedFileEntry(for: url.absoluteString) {
+			if entry.fileURL.pathExtension == "bin" {
+				let link = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
+				if (try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: entry.fileURL)) != nil {
+					temporaryFile = link
+					assetURL = link
+				} else {
+					assetURL = entry.fileURL
+				}
+			} else {
+				assetURL = entry.fileURL
+			}
 		}
 		defer { if let temporaryFile { try? FileManager.default.removeItem(at: temporaryFile) } }
 		try Task.checkCancellation()
