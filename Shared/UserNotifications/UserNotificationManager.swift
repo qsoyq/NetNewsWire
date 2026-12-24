@@ -120,6 +120,9 @@ private extension UserNotificationManager {
 					article.accountID == accountID, articleIDs.contains(article.articleID) else { return nil }
 				return notification.request.identifier
 			}
+			guard !identifiers.isEmpty else {
+				return
+			}
 			UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
 		}
 	}
@@ -134,7 +137,11 @@ private extension UserNotificationManager {
 		content.body = ArticleStringFormatter.shared.truncatedSummary(article)
 		content.threadIdentifier = NotificationArticleReference.threadIdentifier(accountID: article.accountID, feedID: feed.feedID)
 		content.sound = UNNotificationSound.default
-		content.userInfo = [UserInfoKey.articlePath: article.pathUserInfo]
+		var userInfo: [AnyHashable: Any] = [UserInfoKey.articlePath: article.pathUserInfo]
+		if let sidebarItemID = feed.sidebarItemID {
+			userInfo[UserInfoKey.sidebarItemID] = sidebarItemID.userInfo
+		}
+		content.userInfo = userInfo
 		content.categoryIdentifier = Self.notificationCategory
 		if let attachment = thumbnailAttachment(for: article, feed: feed) {
 			content.attachments.append(attachment)

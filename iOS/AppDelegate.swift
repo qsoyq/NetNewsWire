@@ -116,6 +116,7 @@ import Images
 
 		ArticleThemesManager.shared.start()
 		NetworkMonitor.shared.start()
+		MemoryPressureMonitor.shared.start()
 
 #if !SKIP_APP_GROUP_ACCESS
 		ExtensionContainersFile.shared.start()
@@ -146,11 +147,25 @@ import Images
 
 	func applicationDidEnterBackground(_ application: UIApplication) {
 		updateBadge()
+		releaseEvictableMemoryForBackground()
 	}
 
 	func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
 		diagnostics.event("memory warning")
+		VideoCacheSchemeHandler.cancelBackgroundPrefetches()
+		VideoCacheDatabase.shared.releaseMemory()
 		AppNotification.postLowMemory()
+	}
+
+	private func releaseEvictableMemoryForBackground() {
+		// Release disposable caches immediately on backgrounding even if suspendApplication()
+		// is delayed by PiP playback, background status sync, or background task expiration.
+		VideoCacheSchemeHandler.cancelBackgroundPrefetches()
+		VideoCacheDatabase.shared.releaseMemory()
+		ArticleTranslationDocument.releaseSharedWebView()
+		Task {
+			await ArticleTranslationService.shared.releaseMemory()
+		}
 	}
 
 	private func updateBadge() {
@@ -277,10 +292,8 @@ import Images
 					key: starred ? .starred : .read, group: false, completion: completion)
 			default:
 				if let sceneDelegate = response.targetScene?.delegate as? SceneDelegate {
+					sceneDelegate.coordinator.dismissIfLaunchingFromExternalAction()
 					sceneDelegate.handle(response)
-					DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: {
-						sceneDelegate.coordinator.dismissIfLaunchingFromExternalAction()
-					})
 				}
 				completion.finish()
 			}
@@ -335,6 +348,9 @@ private extension AppDelegate {
 		}, expired: { [weak self] in
 			self?.diagnostics.event("background expired")
 			Self.logger.info("Article status background time expired.")
+			// Even when background sync expires before suspendApplication(), flush caches to avoid Jetsam kills.
+			AccountManager.shared.emptyCaches()
+			self?.releaseEvictableMemoryForBackground()
 		})
 	}
 

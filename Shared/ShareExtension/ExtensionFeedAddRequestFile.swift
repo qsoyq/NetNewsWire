@@ -52,15 +52,15 @@ final class ExtensionFeedAddRequestFile: NSObject, NSFilePresenter, Sendable {
 			return
 		}
 
-		NSFileCoordinator.addFilePresenter(self)
-		Task { @MainActor in
-			process()
+		operationQueue.addOperation {
+			NSFileCoordinator.addFilePresenter(self)
+			self.processOnBackgroundQueue()
 		}
 	}
 
 	func presentedItemDidChange() {
-		Task { @MainActor in
-			process()
+		operationQueue.addOperation {
+			self.processOnBackgroundQueue()
 		}
 	}
 
@@ -69,9 +69,9 @@ final class ExtensionFeedAddRequestFile: NSObject, NSFilePresenter, Sendable {
 			assert(didStart)
 		}
 
-		NSFileCoordinator.addFilePresenter(self)
-		Task { @MainActor in
-			process()
+		operationQueue.addOperation {
+			NSFileCoordinator.addFilePresenter(self)
+			self.processOnBackgroundQueue()
 		}
 	}
 
@@ -79,7 +79,9 @@ final class ExtensionFeedAddRequestFile: NSObject, NSFilePresenter, Sendable {
 		didStart.withLock { didStart in
 			assert(didStart)
 		}
-		NSFileCoordinator.removeFilePresenter(self)
+		operationQueue.addOperation {
+			NSFileCoordinator.removeFilePresenter(self)
+		}
 	}
 
 	static func save(_ feedAddRequest: ExtensionFeedAddRequest) {
@@ -119,9 +121,13 @@ final class ExtensionFeedAddRequestFile: NSObject, NSFilePresenter, Sendable {
 	}
 }
 
-@MainActor private extension ExtensionFeedAddRequestFile {
+private extension ExtensionFeedAddRequestFile {
 
-	func process() {
+	func processOnBackgroundQueue() {
+		let fileURL = URL(fileURLWithPath: ExtensionFeedAddRequestFile.filePath)
+		guard FileManager.default.fileExists(atPath: fileURL.path) else {
+			return
+		}
 
 		let decoder = PropertyListDecoder()
 		let encoder = PropertyListEncoder()
@@ -129,17 +135,18 @@ final class ExtensionFeedAddRequestFile: NSObject, NSFilePresenter, Sendable {
 
 		let errorPointer: NSErrorPointer = nil
 		let fileCoordinator = NSFileCoordinator(filePresenter: self)
-		let fileURL = URL(fileURLWithPath: ExtensionFeedAddRequestFile.filePath)
 
 		var requests: [ExtensionFeedAddRequest]?
 
 		fileCoordinator.coordinate(writingItemAt: fileURL, options: [.forMerging], error: errorPointer, byAccessor: { url in
 			do {
-
-				if let fileData = try? Data(contentsOf: url),
-					let decodedRequests = try? decoder.decode([ExtensionFeedAddRequest].self, from: fileData) {
-					requests = decodedRequests
+				guard let fileData = try? Data(contentsOf: url),
+					  let decodedRequests = try? decoder.decode([ExtensionFeedAddRequest].self, from: fileData),
+					  !decodedRequests.isEmpty else {
+					return
 				}
+
+				requests = decodedRequests
 
 				let data = try encoder.encode([ExtensionFeedAddRequest]())
 				try data.write(to: url)
@@ -153,12 +160,17 @@ final class ExtensionFeedAddRequestFile: NSObject, NSFilePresenter, Sendable {
 			Self.logger.error("Save to disk coordination failed: \(error.localizedDescription)")
 		}
 
-		if let requests {
-			for request in requests {
-				processRequest(request)
+		if let requests, !requests.isEmpty {
+			Task { @MainActor in
+				for request in requests {
+					self.processRequest(request)
+				}
 			}
 		}
 	}
+}
+
+@MainActor private extension ExtensionFeedAddRequestFile {
 
 	func processRequest(_ request: ExtensionFeedAddRequest) {
 		var destinationAccountID: String?

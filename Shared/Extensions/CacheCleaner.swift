@@ -25,31 +25,58 @@ struct CacheCleaner {
 			return
 		}
 
-		// If the image disk cache hasn't been flushed for 3 days, delete it
+		// If the image disk cache hasn't been flushed for 3 days, move aside atomically and delete off the main thread.
 		if flushDate.addingTimeInterval(3600 * 24 * 3) < Date() {
 			let tempDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-			let faviconsFolderURL = tempDir.appendingPathComponent("Favicons")
-			let imagesFolderURL = tempDir.appendingPathComponent("Images")
-			let authorAvatarsFolderURL = tempDir.appendingPathComponent("AuthorAvatars")
-			let feedURLToIconURL = tempDir.appendingPathComponent("FeedURLToIconURLCache.plist")
-			let homePageToIconURL = tempDir.appendingPathComponent("HomePageToIconURLCache.plist")
-			let homePagesWithNoIconURL = tempDir.appendingPathComponent("HomePagesWithNoIconURLCache.plist")
-
-			for tempItem in [faviconsFolderURL, imagesFolderURL, authorAvatarsFolderURL, feedURLToIconURL, homePageToIconURL, homePagesWithNoIconURL] {
-				do {
-					logger.info("Removing cache file: \(tempItem.absoluteString)")
-					try FileManager.default.removeItem(at: tempItem)
-				} catch {
-					logger.error("Could not delete cache file: \(error.localizedDescription)")
-				}
-			}
-
+			let itemsToPurge = [
+				tempDir.appendingPathComponent("Favicons"),
+				tempDir.appendingPathComponent("Images"),
+				tempDir.appendingPathComponent("AuthorAvatars"),
+				tempDir.appendingPathComponent("FeedURLToIconURLCache.plist"),
+				tempDir.appendingPathComponent("HomePageToIconURLCache.plist"),
+				tempDir.appendingPathComponent("HomePagesWithNoIconURLCache.plist")
+			]
+			removeItemsOffMainThread(itemsToPurge, in: tempDir)
 			AppDefaults.shared.lastImageCacheFlushDate = Date()
 		}
 	}
 }
 
 private extension CacheCleaner {
+
+	/// Atomically renames cache directories/files aside so new caches can be created immediately
+	/// without blocking app launch, then deletes the renamed items on a background utility task.
+	static func removeItemsOffMainThread(_ urls: [URL], in cacheDir: URL) {
+		let fileManager = FileManager.default
+		let stagingDir = cacheDir.appendingPathComponent(".purge-\(UUID().uuidString)", isDirectory: true)
+		var stagedURLs = [URL]()
+
+		for itemURL in urls where fileManager.fileExists(atPath: itemURL.path) {
+			if stagedURLs.isEmpty {
+				try? fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+			}
+			let destinationURL = stagingDir.appendingPathComponent(itemURL.lastPathComponent)
+			do {
+				try fileManager.moveItem(at: itemURL, to: destinationURL)
+				stagedURLs.append(destinationURL)
+			} catch {
+				stagedURLs.append(itemURL)
+			}
+		}
+
+		guard !stagedURLs.isEmpty else {
+			return
+		}
+
+		let urlsToDelete = stagedURLs
+		Task.detached(priority: .utility) {
+			let bgFileManager = FileManager.default
+			for url in urlsToDelete {
+				try? bgFileManager.removeItem(at: url)
+			}
+			try? bgFileManager.removeItem(at: stagingDir)
+		}
+	}
 
 	/// One-time purge of image caches so that oversized cached images
 	/// are replaced with properly resized versions on re-download.
@@ -66,14 +93,7 @@ private extension CacheCleaner {
 			cacheDir.appendingPathComponent("FeedIcons")
 		]
 
-		for folder in foldersToRemove {
-			do {
-				try FileManager.default.removeItem(at: folder)
-				logger.info("Purged image cache folder: \(folder.lastPathComponent, privacy: .public)")
-			} catch {
-				// Folder may not exist yet — that's fine
-			}
-		}
+		removeItemsOffMainThread(foldersToRemove, in: cacheDir)
 
 		UserDefaults.standard.set(true, forKey: didPurgeImageCachesForResizingKey)
 	}

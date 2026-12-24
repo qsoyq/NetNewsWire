@@ -85,6 +85,7 @@ struct SidebarItemNode: Hashable, Sendable {
 	private var queuedFetchAndMergeShouldAnimate = true
 	private let saveColumnWidthsQueue = CoalescingQueue(name: "Save Column Widths", interval: 0.5)
 	private var fetchSerialNumber = 0
+	private var articleNavigationGeneration = 0
 	private let fetchRequestQueue = FetchRequestQueue()
 	private var performanceFetchInterval: PerformanceDiagnosticInterval?
 	private var performanceRequestID: Int?
@@ -489,22 +490,34 @@ struct SidebarItemNode: Hashable, Sendable {
 	}
 
 	private func restoreSelectedArticle(_ stateInfo: StateRestorationInfo) {
-		defer {
-			isRestoringState = false
-		}
-
 		guard let articleSpecifier = stateInfo.selectedArticle else {
+			isRestoringState = false
 			return
 		}
 
-		let article = articles.article(matching: articleSpecifier) ??
-		AccountManager.shared.fetchArticle(accountID: articleSpecifier.accountID,
-										   articleID: articleSpecifier.articleID)
-
-		if let article {
-			// Disable animation since this function runs only during state restoration on launch.
+		if let article = articles.article(matching: articleSpecifier) {
 			UIView.performWithoutAnimation {
 				selectArticle(article, isShowingExtractedArticle: stateInfo.isShowingExtractedArticle, articleWindowScrollY: stateInfo.articleWindowScrollY)
+			}
+			isRestoringState = false
+			return
+		}
+
+		let generation = articleNavigationGeneration
+		Task { @MainActor [weak self] in
+			let article = await AccountManager.shared.fetchArticleAsync(accountID: articleSpecifier.accountID,
+																		articleID: articleSpecifier.articleID)
+			guard let self else {
+				return
+			}
+			defer {
+				self.isRestoringState = false
+			}
+			guard self.articleNavigationGeneration == generation, self.isRestoringState, let article else {
+				return
+			}
+			UIView.performWithoutAnimation {
+				self.selectArticle(article, isShowingExtractedArticle: stateInfo.isShowingExtractedArticle, articleWindowScrollY: stateInfo.articleWindowScrollY)
 			}
 		}
 	}
@@ -584,6 +597,10 @@ struct SidebarItemNode: Hashable, Sendable {
 	@objc func unreadCountDidChange(_ note: Notification) {
 		// We will handle the filtering of unread feeds in unreadCountDidInitialize after they have all be calculated
 		guard AccountManager.shared.areUnreadCountsInitialized else {
+			return
+		}
+		// Only rebuild the sidebar tree when read feeds are hidden; otherwise badge updates handle unread counts directly.
+		guard isReadFeedsFiltered else {
 			return
 		}
 		queueRebuildBackingStores()
@@ -688,9 +705,14 @@ struct SidebarItemNode: Hashable, Sendable {
 	}
 
 	func userDefaultsDidChange() {
+		let oldSortDirection = sortDirection
+		let oldGroupByFeed = groupByFeed
 		updateTimelineSortDirection()
-		groupByFeed = AppDefaults.shared.timelineGroupByFeed
-		mainTimelineViewController?.resetUI(resetScroll: false)
+		let newGroupByFeed = AppDefaults.shared.timelineGroupByFeed
+		groupByFeed = newGroupByFeed
+		if sortDirection != oldSortDirection || newGroupByFeed != oldGroupByFeed {
+			mainTimelineViewController?.resetUI(resetScroll: false)
+		}
 	}
 
 	func beginSidebarContextMenu() {
@@ -1181,7 +1203,7 @@ struct SidebarItemNode: Hashable, Sendable {
 		return indexPathFor(node)
 	}
 
-	func selectFeed(_ sidebarItem: SidebarItem?, animations: Animations = [], deselectArticle: Bool = true, completion: (() -> Void)? = nil) {
+	func selectFeed(_ sidebarItem: SidebarItem?, animations: Animations = [], deselectArticle: Bool = true, showTimelineColumn: Bool = true, completion: (() -> Void)? = nil) {
 		let indexPath: IndexPath? = {
 			if let sidebarItem, let indexPath = indexPathFor(sidebarItem as AnyObject) {
 				return indexPath
@@ -1189,11 +1211,11 @@ struct SidebarItemNode: Hashable, Sendable {
 				return nil
 			}
 		}()
-		selectSidebarItem(indexPath: indexPath, animations: animations, deselectArticle: deselectArticle, completion: completion)
+		selectSidebarItem(indexPath: indexPath, animations: animations, deselectArticle: deselectArticle, showTimelineColumn: showTimelineColumn, completion: completion)
 		updateNavigationBarSubtitles(nil)
 	}
 
-	func selectSidebarItem(indexPath: IndexPath?, animations: Animations = [], deselectArticle: Bool = true, completion: (() -> Void)? = nil) {
+	func selectSidebarItem(indexPath: IndexPath?, animations: Animations = [], deselectArticle: Bool = true, showTimelineColumn: Bool = true, completion: (() -> Void)? = nil) {
 		Self.logger.debug("SceneCoordinator: selectSidebarItem")
 
 		// Compare by feed identity, not indexPath — indexPath can change when feeds are added/removed
@@ -1202,8 +1224,8 @@ struct SidebarItemNode: Hashable, Sendable {
 			tappedFeed = nodeFor(indexPath)?.representedObject as AnyObject?
 		}
 		guard tappedFeed !== timelineFeed as AnyObject? else {
-			// Same feed — just make sure the timeline is showing.
-			if indexPath != nil {
+			// Same feed — just make sure the timeline is showing when requested.
+			if indexPath != nil && showTimelineColumn {
 				rootSplitViewController.showColumn(.supplementary)
 			}
 			completion?()
@@ -1221,7 +1243,9 @@ struct SidebarItemNode: Hashable, Sendable {
 		if let ip = indexPath, let node = nodeFor(ip), let sidebarItem = node.representedObject as? SidebarItem {
 
 			self.activityManager.selecting(sidebarItem: sidebarItem)
-			self.rootSplitViewController.showColumn(.supplementary)
+			if showTimelineColumn {
+				self.rootSplitViewController.showColumn(.supplementary)
+			}
 			setTimelineFeed(sidebarItem, animated: false) {
 				if self.isReadFeedsFiltered {
 					self.rebuildBackingStores()
@@ -1237,7 +1261,9 @@ struct SidebarItemNode: Hashable, Sendable {
 					self.rebuildBackingStores()
 				}
 				self.activityManager.invalidateSelecting()
-				self.rootSplitViewController.showColumn(.primary)
+				if showTimelineColumn {
+					self.rootSplitViewController.showColumn(.primary)
+				}
 				AppDefaults.shared.selectedSidebarItem = nil
 				completion?()
 			}
@@ -1366,17 +1392,19 @@ struct SidebarItemNode: Hashable, Sendable {
 			isArticleViewControllerPending = true
 		}
 
-		rootSplitViewController.showColumn(.secondary)
-		mainTimelineViewController?.didPushArticleViewController = true
-
 		// Mark article as read before navigating to it, so the read status does not flash unread/read on display
 		markArticles(Set([article!]), statusKey: .read, flag: true)
 
-		mainTimelineViewController?.updateArticleSelection(animations: animations)
+		// Assign the article before showing `.secondary` so first-launch `ArticleViewController.viewDidLoad`
+		// loads the target article once instead of creating a throwaway nil-article WebView first.
 		articleViewController?.article = article
 		if let isShowingExtractedArticle = isShowingExtractedArticle, let articleWindowScrollY = articleWindowScrollY {
 			articleViewController?.restoreScrollPosition = (isShowingExtractedArticle, articleWindowScrollY)
 		}
+
+		rootSplitViewController.showColumn(.secondary)
+		mainTimelineViewController?.didPushArticleViewController = true
+		mainTimelineViewController?.updateArticleSelection(animations: animations)
 	}
 
 	func beginSearching() {
@@ -2485,15 +2513,9 @@ private extension SceneCoordinator {
 		}
 
 		rebuildBackingStores(initialLoad: initialLoad, completion: {
-			self.treeControllerDelegate.resetFilterExceptions()
-			self.selectFeed(nil) {
-				if self.rootSplitViewController.traitCollection.horizontalSizeClass == .compact {
-					DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-						self.selectFavoriteAlias(alias, in: folder, animations: animations, completion: completion)
-					}
-				} else {
-					self.selectFavoriteAlias(alias, in: folder, animations: animations, completion: completion)
-				}
+			self.selectFavoriteAlias(alias, in: folder, animations: animations) {
+				self.treeControllerDelegate.resetFilterExceptions()
+				completion?()
 			}
 		})
 	}
@@ -2519,22 +2541,9 @@ private extension SceneCoordinator {
 		}
 
 		rebuildBackingStores(initialLoad: initialLoad, completion: {
-			self.treeControllerDelegate.resetFilterExceptions()
-			self.selectFeed(nil) {
-				let ensureAndSelect: @MainActor () -> Void = {
-					if self.isReadFeedsFiltered {
-						self.ensureFeedIsAvailableToSelect(feed) {
-							self.selectFeed(feed, animations: animations, completion: completion)
-						}
-					} else {
-						self.selectFeed(feed, animations: animations, completion: completion)
-					}
-				}
-				if self.rootSplitViewController.traitCollection.horizontalSizeClass == .compact {
-					DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: ensureAndSelect)
-				} else {
-					ensureAndSelect()
-				}
+			self.selectFeed(feed, animations: animations) {
+				self.treeControllerDelegate.resetFilterExceptions()
+				completion?()
 			}
 		})
 	}
@@ -2947,7 +2956,8 @@ private extension SceneCoordinator {
 		}
 		updateShowNamesAndIcons()
 		updateUnreadCount()
-		IconImageCache.shared.prefetchImagesForArticles(articles)
+		// Bound initial prefetch to the top window so large smart feeds don't block the main thread.
+		IconImageCache.shared.prefetchImagesForArticles(Array(articles.prefix(40)))
 		mainTimelineViewController?.reloadArticles(animated: animated, resetScroll: resetScroll)
 	}
 
@@ -3311,8 +3321,74 @@ private extension SceneCoordinator {
 			  }
 
 		exceptionArticleFetcher = SingleArticleFetcher(account: account, articleID: articleID)
+		articleNavigationGeneration += 1
+		let generation = articleNavigationGeneration
 
-		if restoreFeedSelection(userInfo, accountID: accountID, feedID: feedID, articleID: articleID) {
+		let jumpInterval = PerformanceDiagnosticLog.begin("Notification jump", details: "feedID=\(feedID)")
+
+		let openDirectly: @MainActor (Article) -> Void = { [weak self] article in
+			guard let self, self.articleNavigationGeneration == generation else {
+				PerformanceDiagnosticLog.end(jumpInterval, details: "result=superseded")
+				return
+			}
+			// On collapsed iPhone cold start (stack has only primary sidebar), ensure supplementary
+			// timeline sits beneath secondary article without animating so Back returns to the timeline.
+			if self.isRootSplitCollapsed,
+			   let navController = self.mainFeedCollectionViewController.navigationController,
+			   let timelineVC = self.mainTimelineViewController,
+			   !navController.viewControllers.contains(timelineVC) {
+				UIView.performWithoutAnimation {
+					self.rootSplitViewController.showColumn(.supplementary)
+				}
+			}
+			self.selectArticle(article)
+			PerformanceDiagnosticLog.end(jumpInterval, details: "result=direct-open")
+			self.syncSidebarAndTimelineInBackground(userInfo: userInfo, account: account, feedID: feedID, article: article)
+		}
+
+		// Instant memory hit if article is already in current timeline.
+		if let inMemoryArticle = idToArticleDictionary[articleID], inMemoryArticle.accountID == accountID {
+			openDirectly(inMemoryArticle)
+			return
+		}
+
+		// Otherwise fetch ONLY this single article by primary key (typically <1ms) instead of
+		// waiting on full feed fetch, sorting, sidebar rebuilds, and hardcoded sleeps.
+		Task { @MainActor [weak self] in
+			let fetched = await account.fetchArticlesAsync(.articleIDs(Set([articleID])))
+			guard let self, self.articleNavigationGeneration == generation else {
+				PerformanceDiagnosticLog.end(jumpInterval, details: "result=superseded")
+				return
+			}
+			if let article = fetched.first {
+				openDirectly(article)
+				return
+			}
+			PerformanceDiagnosticLog.end(jumpInterval, details: "result=fallback")
+			if self.restoreFeedSelection(userInfo, accountID: accountID, feedID: feedID, articleID: articleID) {
+				return
+			}
+			guard let feed = account.existingFeed(withFeedID: feedID) else {
+				return
+			}
+			self.discloseFeed(feed, initialLoad: true) {
+				self.selectArticleInCurrentFeed(articleID)
+			}
+		}
+	}
+
+	private func syncSidebarAndTimelineInBackground(userInfo: [AnyHashable: Any], account: Account, feedID: String, article: Article) {
+		if let sidebarItemIDUserInfo = (userInfo[UserInfoKey.sidebarItemID] ?? userInfo[UserInfoKey.feedIdentifier]) as? [String: String],
+		   let sidebarItemID = SidebarItemIdentifier(userInfo: sidebarItemIDUserInfo),
+		   let sidebarItemNode = nodeFor(sidebarItemID: sidebarItemID),
+		   let sidebarItemIndexPath = indexPathFor(sidebarItemNode) {
+			treeControllerDelegate.addFilterException(sidebarItemID)
+			if let folder = sidebarItemNode.parent?.representedObject as? Folder, let folderSidebarItemID = folder.sidebarItemID {
+				treeControllerDelegate.addFilterException(folderSidebarItemID)
+			}
+			selectSidebarItem(indexPath: sidebarItemIndexPath, animations: [], deselectArticle: false, showTimelineColumn: false) { [weak self] in
+				self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+			}
 			return
 		}
 
@@ -3320,10 +3396,47 @@ private extension SceneCoordinator {
 			return
 		}
 
-		discloseFeed(feed) {
-			DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: {
-				self.selectArticleInCurrentFeed(articleID)
-			})
+		// Already viewing this feed — just ensure the article is present and selected.
+		if let currentFeed = timelineFeed as? Feed, currentFeed.accountID == feed.accountID, currentFeed.feedID == feed.feedID {
+			if idToArticleDictionary[article.articleID] == nil {
+				fetchAndMergeArticlesAsync(animated: false) { [weak self] in
+					self?.mainTimelineViewController?.reinitializeArticles(resetScroll: false)
+					self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+				}
+			} else {
+				mainTimelineViewController?.updateArticleSelection(animations: [])
+			}
+			return
+		}
+
+		// Fast path: feed is already visible in the sidebar snapshot (zero rebuild needed).
+		if let existingIndexPath = indexPathFor(feed) {
+			selectSidebarItem(indexPath: existingIndexPath, animations: [], deselectArticle: false, showTimelineColumn: false) { [weak self] in
+				self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+			}
+			return
+		}
+
+		// Feed is collapsed or filtered out — expand parent and rebuild non-animated, then populate timeline behind ArticleVC.
+		let parentFolder = account.sortedFolders?.first(where: { $0.objectIsChild(feed) })
+		markExpanded(account)
+		if let parentFolder {
+			markExpanded(parentFolder)
+		}
+		if let feedSidebarItemID = feed.sidebarItemID {
+			treeControllerDelegate.addFilterException(feedSidebarItemID)
+		}
+		if let parentFolderSidebarItemID = parentFolder?.sidebarItemID {
+			treeControllerDelegate.addFilterException(parentFolderSidebarItemID)
+		}
+		rebuildBackingStores(initialLoad: true) { [weak self] in
+			guard let self else {
+				return
+			}
+			self.selectFeed(feed, animations: [], deselectArticle: false, showTimelineColumn: false) { [weak self] in
+				self?.treeControllerDelegate.resetFilterExceptions()
+				self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+			}
 		}
 	}
 

@@ -50,7 +50,8 @@ import ErrorLog
 		if let data = try? Data(contentsOf: reportsFile), let saved = try? JSONDecoder().decode([String].self, from: data) {
 			reports = saved
 		}
-		if !journal.pending.isEmpty {
+		let hadPending = !journal.pending.isEmpty
+		if hadPending {
 			journal.interrupted = Array((journal.interrupted + journal.pending.values.sorted()).suffix(24))
 			journal.pending.removeAll()
 			journal.needsAttention = true
@@ -59,7 +60,19 @@ import ErrorLog
 		let version = info?["CFBundleShortVersionString"] as? String ?? "?"
 		let build = info?["CFBundleVersion"] as? String ?? "?"
 		let commit = info?["NNWGitCommit"] as? String ?? "?"
-		event("launch version=\(version) build=\(build) commit=\(commit) iOS=\(UIDevice.current.systemVersion)")
+		let launchMessage = "launch version=\(version) build=\(build) commit=\(commit) iOS=\(UIDevice.current.systemVersion)"
+		if hadPending || Platform.isRunningUnitTests {
+			event(launchMessage)
+		} else {
+			append(entry(launchMessage), saveImmediately: false)
+			// Persist the routine launch marker asynchronously after first frame instead of
+			// stalling AppDelegate.init with a synchronous atomic write.
+			let snapshot = journal
+			let destination = file
+			Task.detached(priority: .utility) {
+				try? JSONEncoder().encode(snapshot).write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+			}
+		}
 	}
 
 	var needsAttention: Bool { journal.needsAttention }
