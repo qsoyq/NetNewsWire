@@ -127,19 +127,30 @@ private extension SidebarTreeControllerDelegate {
 			}
 		}
 
+		var existingNodesByObject = [ObjectIdentifier: Node]()
+		existingNodesByObject.reserveCapacity(containerNode.childNodes.count)
+		for childNode in containerNode.childNodes {
+			existingNodesByObject[ObjectIdentifier(childNode.representedObject)] = childNode
+		}
+
 		var updatedChildNodes = [Node]()
+		updatedChildNodes.reserveCapacity(children.count)
+		var seenNodes = Set<ObjectIdentifier>()
+		seenNodes.reserveCapacity(children.count)
 
 		for representedObject in children {
-
-			if let existingNode = containerNode.childNodeRepresentingObject(representedObject) {
-				if !updatedChildNodes.contains(existingNode) {
-					updatedChildNodes += [existingNode]
+			let objectID = ObjectIdentifier(representedObject)
+			if let existingNode = existingNodesByObject[objectID] {
+				let nodeID = ObjectIdentifier(existingNode)
+				if seenNodes.insert(nodeID).inserted {
+					updatedChildNodes.append(existingNode)
 					continue
 				}
 			}
 
 			if let newNode = self.createNode(representedObject: representedObject, parent: containerNode) {
-				updatedChildNodes += [newNode]
+				seenNodes.insert(ObjectIdentifier(newNode))
+				updatedChildNodes.append(newNode)
 			}
 		}
 

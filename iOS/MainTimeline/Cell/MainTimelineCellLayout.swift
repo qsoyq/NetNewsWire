@@ -108,16 +108,44 @@ struct MainTimelineDefaultCellLayout: MainTimelineCellLayout {
 	static let iconMarginRight = CGFloat(8)
 	static let iconCornerRadius = CGFloat(4)
 
-	static var titleFont: UIFont { UIFont.preferredFont(forTextStyle: .headline) }
+	private final class FontCache {
+		@MainActor static let shared = FontCache()
+
+		@MainActor var titleFont: UIFont
+		@MainActor var feedNameFont: UIFont
+		@MainActor var dateFont: UIFont
+		@MainActor var summaryFont: UIFont
+
+		@MainActor private init() {
+			titleFont = UIFont.preferredFont(forTextStyle: .headline)
+			feedNameFont = UIFont.preferredFont(forTextStyle: .footnote)
+			dateFont = UIFont.preferredFont(forTextStyle: .footnote)
+			summaryFont = UIFont.preferredFont(forTextStyle: .body)
+			NotificationCenter.default.addObserver(forName: UIContentSizeCategory.didChangeNotification, object: nil, queue: .main) { _ in
+				Task { @MainActor in
+					FontCache.shared.reload()
+				}
+			}
+		}
+
+		@MainActor func reload() {
+			titleFont = UIFont.preferredFont(forTextStyle: .headline)
+			feedNameFont = UIFont.preferredFont(forTextStyle: .footnote)
+			dateFont = UIFont.preferredFont(forTextStyle: .footnote)
+			summaryFont = UIFont.preferredFont(forTextStyle: .body)
+		}
+	}
+
+	static var titleFont: UIFont { FontCache.shared.titleFont }
 	static let titleBottomMargin = CGFloat(1)
 
-	static var feedNameFont: UIFont { UIFont.preferredFont(forTextStyle: .footnote) }
+	static var feedNameFont: UIFont { FontCache.shared.feedNameFont }
 	static let feedRightMargin = CGFloat(8)
 
-	static var dateFont: UIFont { UIFont.preferredFont(forTextStyle: .footnote) }
+	static var dateFont: UIFont { FontCache.shared.dateFont }
 	static let dateMarginBottom = CGFloat(1)
 
-	static var summaryFont: UIFont { UIFont.preferredFont(forTextStyle: .body) }
+	static var summaryFont: UIFont { FontCache.shared.summaryFont }
 
 	let height: CGFloat
 	let unreadIndicatorRect: CGRect

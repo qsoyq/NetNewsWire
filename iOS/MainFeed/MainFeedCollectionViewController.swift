@@ -73,6 +73,12 @@ final class MainFeedCollectionViewController: UICollectionViewController, Undoab
 	private var isApplyingSnapshot = false
 	private var queuedSidebarUpdates = [QueuedSidebarUpdate]()
 
+	// Coalescing state for burst notifications during feed refresh.
+	private var prefetchedFeedIDs = Set<SidebarItemIdentifier>()
+	private var pendingUnreadProviderIDs = Set<ObjectIdentifier>()
+	private var pendingUnreadUpdateScheduled = false
+	private var pendingFaviconRefreshScheduled = false
+
 	// Write via applySnapshot/reconfigureItems. Read via currentSidebarSnapshot
 	// and the lookup methods — in an apply completion if you need post-update state.
 	private var dataSource: UICollectionViewDiffableDataSource<String, SidebarItemNode>!
@@ -426,8 +432,17 @@ final class MainFeedCollectionViewController: UICollectionViewController, Undoab
 	}
 
 	func applySnapshot(_ snapshot: NSDiffableDataSourceSnapshot<String, SidebarItemNode>, animatingDifferences: Bool, completion: (() -> Void)? = nil) {
-		let feeds = snapshot.itemIdentifiers.compactMap { $0.node.representedObject as? Feed }
-		IconImageCache.shared.prefetchImagesForFeeds(feeds)
+		var newFeedsToPrefetch = [Feed]()
+		for item in snapshot.itemIdentifiers {
+			if let feed = item.node.representedObject as? Feed,
+			   let id = feed.sidebarItemID,
+			   prefetchedFeedIDs.insert(id).inserted {
+				newFeedsToPrefetch.append(feed)
+			}
+		}
+		if !newFeedsToPrefetch.isEmpty {
+			IconImageCache.shared.prefetchImagesForFeeds(newFeedsToPrefetch)
+		}
 
 		enqueueSidebarUpdate(.full(snapshot, animated: animatingDifferences), completion: completion)
 	}
@@ -957,12 +972,11 @@ final class MainFeedCollectionViewController: UICollectionViewController, Undoab
 
 	@objc func preferredContentSizeCategoryDidChange() {
 		IconImageCache.shared.emptyCache()
+		prefetchedFeedIDs.removeAll()
 		reloadAllVisibleCells()
 	}
 
 	@objc func unreadCountDidChange(_ note: Notification) {
-		updateUI()
-
 		guard let unreadCountProvider = note.object as? UnreadCountProvider else {
 			return
 		}
@@ -980,10 +994,26 @@ final class MainFeedCollectionViewController: UICollectionViewController, Undoab
 			}
 		}
 
-		// Reconfigure through the serialized funnel — mutating visible cells directly
-		// can change their size in the middle of an animated snapshot apply.
+		// Coalesce bursts of per-feed UnreadCountDidChange notifications during refresh into a single snapshot pass.
+		pendingUnreadProviderIDs.insert(ObjectIdentifier(unreadCountProvider as AnyObject))
+		guard !pendingUnreadUpdateScheduled else {
+			return
+		}
+		pendingUnreadUpdateScheduled = true
+		DispatchQueue.main.async { [weak self] in
+			self?.flushPendingUnreadCountUpdates()
+		}
+	}
+
+	private func flushPendingUnreadCountUpdates() {
+		pendingUnreadUpdateScheduled = false
+		let providerIDs = pendingUnreadProviderIDs
+		pendingUnreadProviderIDs.removeAll()
+		guard !providerIDs.isEmpty, dataSource != nil else {
+			return
+		}
 		let nodesToReconfigure = dataSource.snapshot().itemIdentifiers.filter {
-			$0.node.representedObject === unreadCountProvider as AnyObject
+			providerIDs.contains(ObjectIdentifier($0.node.representedObject))
 		}
 		guard !nodesToReconfigure.isEmpty else {
 			return
@@ -1001,7 +1031,16 @@ final class MainFeedCollectionViewController: UICollectionViewController, Undoab
 	}
 
 	@objc func faviconDidBecomeAvailable(_ note: Notification) {
-		applyToAvailableCells(configureIcon)
+		// Coalesce bursts of FaviconDidBecomeAvailable and htmlMetadataAvailable notifications.
+		guard !pendingFaviconRefreshScheduled else {
+			return
+		}
+		pendingFaviconRefreshScheduled = true
+		DispatchQueue.main.async { [weak self] in
+			guard let self else { return }
+			self.pendingFaviconRefreshScheduled = false
+			self.applyToAvailableCells(self.configureIcon)
+		}
 	}
 
 	@objc func feedIconDidBecomeAvailable(_ note: Notification) {
@@ -1221,7 +1260,8 @@ final class MainFeedCollectionViewController: UICollectionViewController, Undoab
 	}
 
 	override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-		let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+		let reuseIdentifier = "BatchFavoriteFeedCell"
+		let cell = tableView.dequeueReusableCell(withIdentifier: reuseIdentifier) ?? UITableViewCell(style: .subtitle, reuseIdentifier: reuseIdentifier)
 		let feed = feeds[indexPath.row]
 		let key = FavoriteFeedKey(feed: feed)
 		let isEligible = isEligible(feed)
@@ -1713,9 +1753,8 @@ extension MainFeedCollectionViewController {
 		guard let feed = feed(at: indexPath), feed.unreadCount > 0 else {
 			return nil
 		}
-		let articles = feed.fetchArticles()
 		guard let contentView = self.collectionView.cellForItem(at: indexPath)?.contentView else {
-				return nil
+			return nil
 		}
 
 		let localizedMenuText = NSLocalizedString("Mark All as Read in “%@”", comment: "Command")
@@ -1726,8 +1765,11 @@ extension MainFeedCollectionViewController {
 
 		let action = UIAlertAction(title: title, style: .default) { [weak self] _ in
 			MarkAsReadAlertController.confirm(self, coordinator: self?.coordinator, confirmTitle: title, sourceType: contentView, cancelCompletion: cancel) { [weak self] in
-				self?.coordinator.markAllAsRead(Array(articles), in: feed)
-				completion(true)
+				Task { @MainActor in
+					let articles = await feed.fetchUnreadArticlesAsync()
+					self?.coordinator.markAllAsRead(Array(articles), in: feed)
+					completion(true)
+				}
 			}
 		}
 		return action
@@ -1855,9 +1897,8 @@ extension MainFeedCollectionViewController {
 		let title = NSString.localizedStringWithFormat(localizedMenuText as NSString, account.nameForDisplay) as String
 		let action = UIAction(title: title, image: Assets.Images.markAllAsRead) { [weak self] _ in
 			MarkAsReadAlertController.confirm(self, coordinator: self?.coordinator, confirmTitle: title, sourceType: contentView) { [weak self] in
-				// If you don’t have this delay the screen flashes when it executes this code
-				DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-					let articles = account.fetchArticles(.unread())
+				Task { @MainActor in
+					let articles = await account.fetchArticlesAsync(.unread())
 					self?.coordinator.markAllAsRead(Array(articles))
 				}
 			}

@@ -30,12 +30,36 @@ import Images
 	let numberOfLines: Int
 	let iconSize: IconSize
 
+	func isSameContent(as other: MainTimelineCellData) -> Bool {
+		accountID == other.accountID &&
+		articleID == other.articleID &&
+		read == other.read &&
+		starred == other.starred &&
+		numberOfLines == other.numberOfLines &&
+		iconSize == other.iconSize &&
+		showIcon == other.showIcon &&
+		showFeedName == other.showFeedName &&
+		iconImage === other.iconImage &&
+		title == other.title &&
+		summary == other.summary &&
+		dateString == other.dateString &&
+		feedName == other.feedName &&
+		byline == other.byline
+	}
+
 	init(article: Article, showFeedName: ShowFeedName, feedName: String?, byline: String?, iconImage: IconImage?, showIcon: Bool, numberOfLines: Int, iconSize: IconSize) {
 
 		self.accountID = article.accountID
 		self.articleID = article.articleID
 		self.title = ArticleStringFormatter.shared.truncatedTitle(article)
-		self.attributedTitle = ArticleStringFormatter.shared.attributedTruncatedTitle(article)
+		// Fast path: 95%+ of titles contain no HTML markup or entities, avoiding double sanitization + HTML parser overhead.
+		if let rawTitle = article.title, !rawTitle.isEmpty,
+		   !rawTitle.utf8.contains(UInt8(ascii: "<")),
+		   !rawTitle.utf8.contains(UInt8(ascii: "&")) {
+			self.attributedTitle = NSAttributedString(string: self.title)
+		} else {
+			self.attributedTitle = ArticleStringFormatter.shared.attributedTruncatedTitle(article)
+		}
 
 		let truncatedSummary = ArticleStringFormatter.shared.truncatedSummary(article)
 		if self.title.isEmpty && truncatedSummary.isEmpty {

@@ -33,7 +33,7 @@ class MainFeedCollectionViewFolderCell: UICollectionViewCell {
 				unreadCountLabel.isHidden = true
 			} else {
 				unreadCountLabel.isHidden = false
-				updateUnreadCountVisibility()
+				updateUnreadCountVisibility(animated: false)
 			}
 			unreadCountLabel.text = newValue.formatted()
 		}

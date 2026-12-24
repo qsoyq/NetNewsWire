@@ -13,19 +13,31 @@ import UIKit
 @MainActor final class SingleLineUILabelSizer {
 
 	let font: UIFont
+	private let attributes: [NSAttributedString.Key: Any]
 	private var cache = [String: CGSize]()
+	private static let maxEntriesPerFont = 1000
 
 	init(font: UIFont) {
 		self.font = font
+		self.attributes = [.font: font]
 	}
 
 	func size(for text: String) -> CGSize {
 		if let cachedSize = cache[text] {
 			return cachedSize
 		}
-		let height = text.height(withConstrainedWidth: .greatestFiniteMagnitude, font: font)
-		let width = text.width(withConstrainedHeight: .greatestFiniteMagnitude, font: font)
-		let calculatedSize = CGSize(width: ceil(width), height: ceil(height))
+		if text.isEmpty {
+			let emptySize = CGSize(width: 0, height: ceil(font.lineHeight))
+			cache[text] = emptySize
+			return emptySize
+		}
+		// Single CoreText measurement pass computes both width and height together.
+		let constraintRect = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+		let boundingBox = text.boundingRect(with: constraintRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes, context: nil)
+		let calculatedSize = CGSize(width: ceil(boundingBox.width), height: ceil(boundingBox.height))
+		if cache.count >= Self.maxEntriesPerFont {
+			cache.removeAll(keepingCapacity: true)
+		}
 		cache[text] = calculatedSize
 		return calculatedSize
 	}

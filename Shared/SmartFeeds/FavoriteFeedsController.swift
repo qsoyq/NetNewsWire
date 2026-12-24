@@ -131,8 +131,7 @@ extension FavoriteFeedsAllFeed: ArticleFetcher {
 	private var structureGeneration = 0
 
 	var hasFavorites: Bool {
-		pruneInvalidKeys()
-		return !keys.isEmpty
+		!keys.isEmpty
 	}
 
 	var aliases: [FavoriteFeedAlias] {

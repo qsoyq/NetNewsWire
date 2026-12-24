@@ -54,7 +54,7 @@ final class MainFeedCollectionHeaderReusableView: UICollectionReusableView {
 		}
 		set {
 			_unreadCount = newValue
-			updateUnreadCount()
+			updateUnreadCount(animated: false)
 			unreadCountLabel.text = newValue.formatted()
 		}
 	}

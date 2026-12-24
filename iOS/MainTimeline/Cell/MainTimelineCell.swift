@@ -25,8 +25,27 @@ final class MainTimelineCell: UICollectionViewCell {
 	private lazy var indicatorView = IconView()
 	private let topSeparator = UIView()
 
+	private struct LayoutCacheKey {
+		let width: CGFloat
+		let isAccessibility: Bool
+		let cellData: MainTimelineCellData
+
+		@MainActor func matches(_ other: LayoutCacheKey) -> Bool {
+			width == other.width && isAccessibility == other.isAccessibility && cellData.isSameContent(as: other.cellData)
+		}
+	}
+
+	private var cachedLayoutKey: LayoutCacheKey?
+	private var cachedLayout: MainTimelineCellLayout?
+	private var cachedIsInExpandedSplitView: Bool?
+
 	var cellData: MainTimelineCellData! {
 		didSet {
+			if let oldValue, let newValue = cellData, oldValue.isSameContent(as: newValue) {
+				return
+			}
+			cachedLayoutKey = nil
+			cachedLayout = nil
 			updateSubviews()
 		}
 	}
@@ -41,9 +60,16 @@ final class MainTimelineCell: UICollectionViewCell {
 		commonInit()
 	}
 
+	override func didMoveToWindow() {
+		super.didMoveToWindow()
+		cachedIsInExpandedSplitView = computeIsInExpandedSplitView()
+	}
+
 	override func prepareForReuse() {
 		super.prepareForReuse()
 		indicatorView.isHidden = true
+		cachedLayoutKey = nil
+		cachedLayout = nil
 	}
 
 	override func preferredLayoutAttributesFitting(_ layoutAttributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
@@ -146,6 +172,17 @@ private extension MainTimelineCell {
 	// and on large iPhones in landscape. Found via the responder chain, so this
 	// is false for a cell that isn't in the view hierarchy yet.
 	var isInExpandedSplitView: Bool {
+		if let cached = cachedIsInExpandedSplitView {
+			return cached
+		}
+		let computed = computeIsInExpandedSplitView()
+		if window != nil {
+			cachedIsInExpandedSplitView = computed
+		}
+		return computed
+	}
+
+	func computeIsInExpandedSplitView() -> Bool {
 		var responder: UIResponder? = self
 		while let currentResponder = responder {
 			if let viewController = currentResponder as? UIViewController {
@@ -181,16 +218,31 @@ private extension MainTimelineCell {
 			view.isAccessibilityElement = false
 		}
 		indicatorView.isHidden = true
+		registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitPreferredContentSizeCategory.self]) { (cell: MainTimelineCell, _) in
+			cell.cachedIsInExpandedSplitView = cell.computeIsInExpandedSplitView()
+			cell.cachedLayoutKey = nil
+			cell.cachedLayout = nil
+		}
 	}
 
 	func updatedLayout(width: CGFloat) -> MainTimelineCellLayout {
-		guard cellData != nil else {
+		guard let cellData else {
 			return MainTimelineDefaultCellLayout(width: width, insets: .zero, cellData: MainTimelineCellData())
 		}
-		if traitCollection.preferredContentSizeCategory.isAccessibilityCategory {
-			return MainTimelineAccessibilityCellLayout(width: width, insets: .zero, cellData: cellData)
+		let isAccessibility = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+		let key = LayoutCacheKey(width: width, isAccessibility: isAccessibility, cellData: cellData)
+		if let cachedLayout, let cachedLayoutKey, cachedLayoutKey.matches(key) {
+			return cachedLayout
 		}
-		return MainTimelineDefaultCellLayout(width: width, insets: .zero, cellData: cellData)
+		let layout: MainTimelineCellLayout
+		if isAccessibility {
+			layout = MainTimelineAccessibilityCellLayout(width: width, insets: .zero, cellData: cellData)
+		} else {
+			layout = MainTimelineDefaultCellLayout(width: width, insets: .zero, cellData: cellData)
+		}
+		cachedLayoutKey = key
+		cachedLayout = layout
+		return layout
 	}
 
 	func setFrame(for label: UILabel, rect: CGRect) {
