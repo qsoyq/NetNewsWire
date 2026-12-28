@@ -8,6 +8,115 @@ import UIKit
 
 @MainActor @Suite(.serialized) struct MainTimelineStatusRefreshTests {
 
+	@Test(arguments: [false, true])
+	func notificationBackWhileFeedIsUnavailableThenRecovers(leaveBeforeRecovery: Bool) async throws {
+		let fixture = try await TimelineFixture()
+		defer { fixture.close() }
+		let coordinator = fixture.coordinator
+		let feed = try #require(coordinator.timelineFeed as? Feed)
+		let sidebarID = try #require(feed.sidebarItemID)
+		let article = fixture.articles[0]
+		let userInfo: [AnyHashable: Any] = [
+			UserInfoKey.articlePath: article.pathUserInfo,
+			UserInfoKey.sidebarItemID: sidebarID.userInfo
+		]
+
+		// Keep the local articles but make the subscription unavailable, even
+		// if an old sidebar snapshot still has a row for it.
+		coordinator.selectFeed(nil)
+		fixture.account.removeFeedFromTreeAtTopLevel(feed)
+		for _ in 0..<150 where fixture.timeline.viewIfLoaded?.window != nil {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		try #require(fixture.account.existingFeed(withFeedID: article.feedID) == nil)
+		coordinator.handleReadArticle(userInfo)
+		for _ in 0..<150 where !coordinator.isArticleViewControllerShowing || coordinator.isArticleViewControllerPending {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		try #require(coordinator.currentArticle == article)
+		try #require(coordinator.isArticleViewControllerShowing)
+		#expect(fixture.articles == [article])
+		coordinator.refreshTimeline(resetScroll: false)
+		coordinator.navigateToTimeline()
+		for _ in 0..<150 where coordinator.isArticleViewControllerShowing || fixture.collectionView.visibleCells.isEmpty {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		#expect(!coordinator.isArticleViewControllerShowing)
+		#expect(fixture.articles == [article])
+		#expect(fixture.collectionView.visibleCells.count == 1)
+
+		if leaveBeforeRecovery {
+			coordinator.selectFeed(nil)
+			fixture.account.addFeedToTreeAtTopLevel(feed)
+			for _ in 0..<150 where coordinator.nodeFor(sidebarItemID: sidebarID) == nil || fixture.timeline.viewIfLoaded?.window != nil {
+				try await Task.sleep(for: .milliseconds(20))
+			}
+			#expect(coordinator.nodeFor(sidebarItemID: sidebarID) != nil)
+			#expect(coordinator.timelineFeed == nil)
+			#expect(fixture.articles.isEmpty)
+			return
+		}
+
+		fixture.account.addFeedToTreeAtTopLevel(feed)
+		for _ in 0..<150 where fixture.articles.count != 40 || coordinator.currentFeedIndexPath == nil {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		#expect(coordinator.timelineFeed as? Feed === feed)
+		#expect(coordinator.currentFeedIndexPath != nil)
+		#expect(fixture.articles.count == 40)
+		#expect(fixture.articles.contains(article))
+	}
+
+	@Test(arguments: [false, true])
+	func notificationBackKeepsArticleInFilteredTimeline(fromSidebar: Bool) async throws {
+		let fixture = try await TimelineFixture()
+		defer { fixture.close() }
+		let coordinator = fixture.coordinator
+		let article = fixture.articles[0]
+		let sidebarID = try #require(coordinator.timelineFeed?.sidebarItemID)
+		let userInfo: [AnyHashable: Any] = [
+			UserInfoKey.articlePath: article.pathUserInfo,
+			UserInfoKey.sidebarItemID: sidebarID.userInfo
+		]
+
+		// The notification can outlive its unread row, e.g. after a sync.
+		try await fixture.account.markArticles(articleIDs: Set(fixture.articles.map(\.articleID)), statusKey: .read, flag: true)
+		coordinator.toggleReadArticlesFilter()
+		defer {
+			if coordinator.timelineFeed?.sidebarItemID == sidebarID && coordinator.isReadArticlesFiltered {
+				coordinator.toggleReadArticlesFilter()
+			}
+		}
+		for _ in 0..<150 where !fixture.articles.isEmpty {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		try #require(fixture.articles.isEmpty)
+		if fromSidebar {
+			coordinator.selectFeed(nil)
+			coordinator.collapse(try #require(fixture.account.containerID))
+			for _ in 0..<150 where fixture.timeline.viewIfLoaded?.window != nil {
+				try await Task.sleep(for: .milliseconds(20))
+			}
+			try #require(coordinator.timelineFeed == nil)
+		}
+
+		coordinator.handleReadArticle(userInfo)
+		for _ in 0..<150 where !coordinator.isArticleViewControllerShowing || coordinator.isArticleViewControllerPending {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		try #require(coordinator.isArticleViewControllerShowing)
+		try #require(coordinator.currentArticle == article)
+		#expect(coordinator.timelineFeed?.sidebarItemID == sidebarID)
+		#expect(fixture.articles == [article])
+		coordinator.navigateToTimeline()
+		for _ in 0..<150 where coordinator.isArticleViewControllerShowing || fixture.collectionView.visibleCells.isEmpty {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		#expect(!coordinator.isArticleViewControllerShowing)
+		#expect(fixture.articles == [article])
+		#expect(fixture.collectionView.visibleCells.count == 1)
+	}
+
 	@Test(arguments: [false, true], [false, true])
 	func displayingCellUsesLatestReadAndStarredStatus(read: Bool, starred: Bool) async throws {
 		let fixture = try await TimelineFixture()

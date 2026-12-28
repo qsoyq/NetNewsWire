@@ -1203,7 +1203,7 @@ struct SidebarItemNode: Hashable, Sendable {
 		return indexPathFor(node)
 	}
 
-	func selectFeed(_ sidebarItem: SidebarItem?, animations: Animations = [], deselectArticle: Bool = true, showTimelineColumn: Bool = true, completion: (() -> Void)? = nil) {
+	func selectFeed(_ sidebarItem: SidebarItem?, animations: Animations = [], deselectArticle: Bool = true, completion: (() -> Void)? = nil) {
 		let indexPath: IndexPath? = {
 			if let sidebarItem, let indexPath = indexPathFor(sidebarItem as AnyObject) {
 				return indexPath
@@ -1211,11 +1211,11 @@ struct SidebarItemNode: Hashable, Sendable {
 				return nil
 			}
 		}()
-		selectSidebarItem(indexPath: indexPath, animations: animations, deselectArticle: deselectArticle, showTimelineColumn: showTimelineColumn, completion: completion)
+		selectSidebarItem(indexPath: indexPath, animations: animations, deselectArticle: deselectArticle, completion: completion)
 		updateNavigationBarSubtitles(nil)
 	}
 
-	func selectSidebarItem(indexPath: IndexPath?, animations: Animations = [], deselectArticle: Bool = true, showTimelineColumn: Bool = true, completion: (() -> Void)? = nil) {
+	func selectSidebarItem(indexPath: IndexPath?, animations: Animations = [], deselectArticle: Bool = true, completion: (() -> Void)? = nil) {
 		Self.logger.debug("SceneCoordinator: selectSidebarItem")
 
 		// Compare by feed identity, not indexPath — indexPath can change when feeds are added/removed
@@ -1225,7 +1225,7 @@ struct SidebarItemNode: Hashable, Sendable {
 		}
 		guard tappedFeed !== timelineFeed as AnyObject? else {
 			// Same feed — just make sure the timeline is showing when requested.
-			if indexPath != nil && showTimelineColumn {
+			if indexPath != nil {
 				rootSplitViewController.showColumn(.supplementary)
 			}
 			completion?()
@@ -1243,9 +1243,7 @@ struct SidebarItemNode: Hashable, Sendable {
 		if let ip = indexPath, let node = nodeFor(ip), let sidebarItem = node.representedObject as? SidebarItem {
 
 			self.activityManager.selecting(sidebarItem: sidebarItem)
-			if showTimelineColumn {
-				self.rootSplitViewController.showColumn(.supplementary)
-			}
+			self.rootSplitViewController.showColumn(.supplementary)
 			setTimelineFeed(sidebarItem, animated: false) {
 				if self.isReadFeedsFiltered {
 					self.rebuildBackingStores()
@@ -1261,9 +1259,7 @@ struct SidebarItemNode: Hashable, Sendable {
 					self.rebuildBackingStores()
 				}
 				self.activityManager.invalidateSelecting()
-				if showTimelineColumn {
-					self.rootSplitViewController.showColumn(.primary)
-				}
+				self.rootSplitViewController.showColumn(.primary)
 				AppDefaults.shared.selectedSidebarItem = nil
 				completion?()
 			}
@@ -2369,6 +2365,14 @@ private extension SceneCoordinator {
 		Self.rebuildCount += 1
 #endif
 
+		// Resolve only the fallback still on screen. A later navigation owns its own timeline.
+		if let fallback = timelineFeed as? NotificationArticleTimeline,
+		   let feed = fallback.article.feed, let account = feed.account {
+			timelineFeed = feed
+			AppDefaults.shared.selectedSidebarItem = feed.sidebarItemID
+			expandSidebarContainers(for: feed, in: account)
+			mergeDirectOpenTimeline()
+		}
 		addToFilterExceptionsIfNecessary(timelineFeed)
 		treeController.rebuild()
 		treeControllerDelegate.resetFilterExceptions()
@@ -2384,8 +2388,13 @@ private extension SceneCoordinator {
 			}
 			// The data source reflects the new snapshot only after the apply
 			// completes — recomputing earlier would read the old layout.
-			if self.currentFeedIndexPath != nil {
-				self.currentFeedIndexPath = self.indexPathFor(self.timelineFeed as AnyObject)
+			// A deep link can select a feed before its first visible sidebar row.
+			if let timelineFeed = self.timelineFeed {
+				let wasMissing = self.currentFeedIndexPath == nil
+				self.currentFeedIndexPath = self.indexPathFor(timelineFeed as AnyObject)
+				if wasMissing && self.currentFeedIndexPath != nil {
+					self.mainFeedCollectionViewController.updateFeedSelection(animations: [])
+				}
 			}
 			completion?()
 		}
@@ -3107,8 +3116,15 @@ private extension SceneCoordinator {
 			}
 		}
 
+		// An in-place refresh can finish after Back cleared currentArticle. If both
+		// fetches return nothing, keep the same row we tried to fetch above.
+		let retainedArticle = emptyFirst ? nil : currentArticle
 		fetchUnsortedArticlesAsync(for: fetchers) { [weak self] (articles) in
-			self?.replaceArticles(with: articles, animated: animated, completion: completion)
+			if articles.isEmpty, let retainedArticle {
+				self?.replaceArticles(with: Set([retainedArticle]), animated: animated, completion: completion)
+			} else {
+				self?.replaceArticles(with: articles, animated: animated, completion: completion)
+			}
 		}
 
 	}
@@ -3302,6 +3318,28 @@ private extension SceneCoordinator {
 		}
 	}
 
+}
+
+// MARK: Article deep links
+
+/// A local article can outlive its sidebar entry. Keep it available across
+/// refreshes without registering a subscription or persisting a fake selection.
+@MainActor private struct NotificationArticleTimeline: SidebarItem {
+	let article: Article
+	var account: Account? { article.account }
+	var sidebarItemID: SidebarItemIdentifier? { nil }
+	var nameForDisplay: String { NSLocalizedString("Articles", comment: "Articles") }
+	var defaultReadFilterType: ReadFilterType { .none }
+	var unreadCount: Int { article.status.read ? 0 : 1 }
+
+	func fetchArticles() -> Set<Article> { [article] }
+	func fetchArticlesAsync() async -> Set<Article> { [article] }
+	func fetchUnreadArticles() -> Set<Article> { article.status.read ? [] : [article] }
+	func fetchUnreadArticlesAsync() async -> Set<Article> { fetchUnreadArticles() }
+}
+
+extension SceneCoordinator {
+
 	func handleReadArticle(_ userInfo: [AnyHashable: Any]?) {
 		guard let userInfo = userInfo else {
 			return
@@ -3315,12 +3353,12 @@ private extension SceneCoordinator {
 			  let accountName = articlePathUserInfo[ArticlePathKey.accountName] as? String,
 			  let feedID = articlePathUserInfo[ArticlePathKey.feedID] as? String,
 			  let articleID = articlePathUserInfo[ArticlePathKey.articleID] as? String,
-			  let accountNode = findAccountNode(accountID: accountID, accountName: accountName),
-			  let account = accountNode.representedObject as? Account else {
+			  let account = AccountManager.shared.existingAccount(accountID: accountID)
+				?? (findAccountNode(accountID: accountID, accountName: accountName)?.representedObject as? Account),
+			  account.isActive else {
 				  return
 			  }
 
-		exceptionArticleFetcher = SingleArticleFetcher(account: account, articleID: articleID)
 		articleNavigationGeneration += 1
 		let generation = articleNavigationGeneration
 
@@ -3331,19 +3369,24 @@ private extension SceneCoordinator {
 				PerformanceDiagnosticLog.end(jumpInterval, details: "result=superseded")
 				return
 			}
+			self.prepareTimelineForDirectOpen(userInfo: userInfo, account: account, article: article)
 			// On collapsed iPhone cold start (stack has only primary sidebar), ensure supplementary
 			// timeline sits beneath secondary article without animating so Back returns to the timeline.
 			if self.isRootSplitCollapsed,
 			   let navController = self.mainFeedCollectionViewController.navigationController,
 			   let timelineVC = self.mainTimelineViewController,
-			   !navController.viewControllers.contains(timelineVC) {
+			   !navController.viewControllers.contains(where: { $0 === timelineVC || $0 === timelineVC.navigationController }) {
 				UIView.performWithoutAnimation {
 					self.rootSplitViewController.showColumn(.supplementary)
 				}
 			}
 			self.selectArticle(article)
 			PerformanceDiagnosticLog.end(jumpInterval, details: "result=direct-open")
-			self.syncSidebarAndTimelineInBackground(userInfo: userInfo, account: account, feedID: feedID, article: article)
+			if self.currentFeedIndexPath == nil, let feed = self.timelineFeed as? Feed,
+			   feed.accountID == account.accountID, feed.feedID == article.feedID {
+				self.expandSidebarContainers(for: feed, in: account)
+				self.rebuildBackingStores(initialLoad: true)
+			}
 		}
 
 		// Instant memory hit if article is already in current timeline.
@@ -3364,11 +3407,13 @@ private extension SceneCoordinator {
 				openDirectly(article)
 				return
 			}
-			PerformanceDiagnosticLog.end(jumpInterval, details: "result=fallback")
-			if self.restoreFeedSelection(userInfo, accountID: accountID, feedID: feedID, articleID: articleID) {
+			guard let feed = account.existingFeed(withFeedID: feedID) else {
+				PerformanceDiagnosticLog.end(jumpInterval, details: "result=unavailable")
 				return
 			}
-			guard let feed = account.existingFeed(withFeedID: feedID) else {
+			PerformanceDiagnosticLog.end(jumpInterval, details: "result=fallback")
+			self.exceptionArticleFetcher = SingleArticleFetcher(account: account, articleID: articleID)
+			if self.restoreFeedSelection(userInfo, accountID: accountID, feedID: feedID, articleID: articleID) {
 				return
 			}
 			self.discloseFeed(feed, initialLoad: true) {
@@ -3377,65 +3422,68 @@ private extension SceneCoordinator {
 		}
 	}
 
-	private func syncSidebarAndTimelineInBackground(userInfo: [AnyHashable: Any], account: Account, feedID: String, article: Article) {
-		if let sidebarItemIDUserInfo = (userInfo[UserInfoKey.sidebarItemID] ?? userInfo[UserInfoKey.feedIdentifier]) as? [String: String],
-		   let sidebarItemID = SidebarItemIdentifier(userInfo: sidebarItemIDUserInfo),
-		   let sidebarItemNode = nodeFor(sidebarItemID: sidebarItemID),
-		   let sidebarItemIndexPath = indexPathFor(sidebarItemNode) {
-			treeControllerDelegate.addFilterException(sidebarItemID)
-			if let folder = sidebarItemNode.parent?.representedObject as? Folder, let folderSidebarItemID = folder.sidebarItemID {
-				treeControllerDelegate.addFilterException(folderSidebarItemID)
-			}
-			selectSidebarItem(indexPath: sidebarItemIndexPath, animations: [], deselectArticle: false, showTimelineColumn: false) { [weak self] in
-				self?.mainTimelineViewController?.updateArticleSelection(animations: [])
-			}
-			return
+}
+
+private extension SceneCoordinator {
+
+	func prepareTimelineForDirectOpen(userInfo: [AnyHashable: Any], account: Account, article: Article) {
+		// Handoff can name a folder or smart feed. Otherwise use the actual feed even
+		// if its sidebar row hasn't appeared yet.
+		let sidebarItem: SidebarItem
+		let indexPath: IndexPath?
+		if let info = (userInfo[UserInfoKey.sidebarItemID] ?? userInfo[UserInfoKey.feedIdentifier]) as? [String: String],
+		   let id = SidebarItemIdentifier(userInfo: info), id != .feed(article.accountID, article.feedID),
+		   let node = nodeFor(sidebarItemID: id), let item = node.representedObject as? SidebarItem,
+		   !(item is Feed), let path = indexPathFor(node) {
+			sidebarItem = item
+			indexPath = path
+		} else if let feed = account.existingFeed(withFeedID: article.feedID) {
+			sidebarItem = feed
+			indexPath = indexPathFor(feed)
+		} else {
+			sidebarItem = NotificationArticleTimeline(article: article)
+			indexPath = nil
 		}
 
-		guard let feed = account.existingFeed(withFeedID: feedID) else {
-			return
-		}
-
-		// Already viewing this feed — just ensure the article is present and selected.
-		if let currentFeed = timelineFeed as? Feed, currentFeed.accountID == feed.accountID, currentFeed.feedID == feed.feedID {
-			if idToArticleDictionary[article.articleID] == nil {
-				fetchAndMergeArticlesAsync(animated: false) { [weak self] in
-					self?.mainTimelineViewController?.reinitializeArticles(resetScroll: false)
-					self?.mainTimelineViewController?.updateArticleSelection(animations: [])
-				}
+		let sameFeed = sidebarItem.sidebarItemID != nil && timelineFeed?.sidebarItemID == sidebarItem.sidebarItemID
+		if !sameFeed {
+			videoPlaybackArticles.removeAll()
+			if sidebarItem is NotificationArticleTimeline {
+				cancelPendingAsyncFetches()
+				activityManager.invalidateSelecting()
 			} else {
-				mainTimelineViewController?.updateArticleSelection(animations: [])
+				activityManager.selecting(sidebarItem: sidebarItem)
 			}
-			return
+			timelineFeed = sidebarItem
+			AppDefaults.shared.selectedSidebarItem = sidebarItem.sidebarItemID
 		}
+		currentFeedIndexPath = indexPath
+		mainFeedCollectionViewController.updateFeedSelection(animations: [])
 
-		// Fast path: feed is already visible in the sidebar snapshot (zero rebuild needed).
-		if let existingIndexPath = indexPathFor(feed) {
-			selectSidebarItem(indexPath: existingIndexPath, animations: [], deselectArticle: false, showTimelineColumn: false) { [weak self] in
-				self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+		// Back must already have a row when the detail opens. A merge keeps that
+		// row even if marking it read excludes it from the incoming unread fetch.
+		if !sameFeed || idToArticleDictionary[article.articleID]?.accountID != article.accountID {
+			replaceArticles(with: sameFeed ? articles + [article] : [article], animated: false)
+			if !(sidebarItem is NotificationArticleTimeline) {
+				mergeDirectOpenTimeline()
 			}
-			return
 		}
+	}
 
-		// Feed is collapsed or filtered out — expand parent and rebuild non-animated, then populate timeline behind ArticleVC.
+	func mergeDirectOpenTimeline() {
+		fetchAndMergeArticlesAsync(animated: false) { [weak self] in
+			self?.mainTimelineViewController?.reinitializeArticles(resetScroll: false)
+			self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+		}
+	}
+
+	func expandSidebarContainers(for feed: Feed, in account: Account) {
 		let parentFolder = account.sortedFolders?.first(where: { $0.objectIsChild(feed) })
 		markExpanded(account)
 		if let parentFolder {
 			markExpanded(parentFolder)
-		}
-		if let feedSidebarItemID = feed.sidebarItemID {
-			treeControllerDelegate.addFilterException(feedSidebarItemID)
-		}
-		if let parentFolderSidebarItemID = parentFolder?.sidebarItemID {
-			treeControllerDelegate.addFilterException(parentFolderSidebarItemID)
-		}
-		rebuildBackingStores(initialLoad: true) { [weak self] in
-			guard let self else {
-				return
-			}
-			self.selectFeed(feed, animations: [], deselectArticle: false, showTimelineColumn: false) { [weak self] in
-				self?.treeControllerDelegate.resetFilterExceptions()
-				self?.mainTimelineViewController?.updateArticleSelection(animations: [])
+			if let id = parentFolder.sidebarItemID {
+				treeControllerDelegate.addFilterException(id)
 			}
 		}
 	}
