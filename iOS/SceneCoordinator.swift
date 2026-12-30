@@ -85,7 +85,9 @@ struct SidebarItemNode: Hashable, Sendable {
 	private var queuedFetchAndMergeShouldAnimate = true
 	private let saveColumnWidthsQueue = CoalescingQueue(name: "Save Column Widths", interval: 0.5)
 	private var fetchSerialNumber = 0
-	private var articleNavigationGeneration = 0
+	private var pendingArticleNavigationState = PendingArticleNavigationState()
+	private var stateRestorationTask: Task<Void, Never>?
+	private var articleDeepLinkTask: Task<Void, Never>?
 	private let fetchRequestQueue = FetchRequestQueue()
 	private var performanceFetchInterval: PerformanceDiagnosticInterval?
 	private var performanceRequestID: Int?
@@ -114,7 +116,9 @@ struct SidebarItemNode: Hashable, Sendable {
 	private var isSearching: Bool = false
 	private var savedSearchArticles: ArticleArray?
 	private var savedSearchArticleIDs: Set<String>?
-	private var isRestoringState = false
+	private var isRestoringState: Bool {
+		pendingArticleNavigationState.isRestoringState
+	}
 
 	var isTimelineViewControllerPending = false
 	var isArticleViewControllerPending = false
@@ -438,10 +442,11 @@ struct SidebarItemNode: Hashable, Sendable {
 		restoreWindowState(stateInfo, restoreSelection: restoreSelection)
 	}
 
-	private func restoreWindowState(_ stateInfo: StateRestorationInfo, restoreSelection: Bool) {
+	func restoreWindowState(_ stateInfo: StateRestorationInfo, restoreSelection: Bool) {
 		Self.logger.debug("SceneCoordinator: restoreWindowState")
 
-		isRestoringState = true
+		cancelPendingArticleTasks()
+		let generation = pendingArticleNavigationState.beginStateRestoration()
 
 		if AppDefaults.shared.isFirstRun {
 			// Expand top-level items on first run.
@@ -466,58 +471,72 @@ struct SidebarItemNode: Hashable, Sendable {
 		treeControllerDelegate.isReadFiltered = stateInfo.hideReadFeeds
 
 		guard restoreSelection else {
-			isRestoringState = false
+			pendingArticleNavigationState.finishStateRestoration()
 			return
 		}
 
-		restoreSelectedSidebarItemAndArticle(stateInfo)
+		restoreSelectedSidebarItemAndArticle(stateInfo, generation: generation)
 	}
 
-	private func restoreSelectedSidebarItemAndArticle(_ stateInfo: StateRestorationInfo) {
+	private func restoreSelectedSidebarItemAndArticle(_ stateInfo: StateRestorationInfo, generation: Int) {
 		guard let selectedSidebarItem = stateInfo.selectedSidebarItem else {
-			isRestoringState = false
+			pendingArticleNavigationState.finishStateRestoration()
 			return
 		}
 
 		guard let sidebarItemNode = nodeFor(sidebarItemID: selectedSidebarItem),
 			  let indexPath = indexPathFor(sidebarItemNode) else {
-			isRestoringState = false
+			pendingArticleNavigationState.finishStateRestoration()
 			return
 		}
-		selectSidebarItem(indexPath: indexPath, animations: []) {
-			self.restoreSelectedArticle(stateInfo)
+		selectSidebarItem(indexPath: indexPath, animations: [], deselectArticle: false, cancelsPendingArticleNavigation: false) { [weak self] in
+			self?.restoreSelectedArticle(stateInfo, generation: generation)
 		}
 	}
 
-	private func restoreSelectedArticle(_ stateInfo: StateRestorationInfo) {
+	private func restoreSelectedArticle(_ stateInfo: StateRestorationInfo, generation: Int) {
+		let isExpectedSidebarItem = stateInfo.selectedSidebarItem == nil || timelineFeed?.sidebarItemID == stateInfo.selectedSidebarItem
+		guard pendingArticleNavigationState.canCompleteStateRestoration(generation: generation, isExpectedSidebarItem: isExpectedSidebarItem, isShowingCollapsedHome: isShowingCollapsedFeedsHome) else {
+			if pendingArticleNavigationState.isCurrent(generation) {
+				pendingArticleNavigationState.finishStateRestoration()
+			}
+			return
+		}
 		guard let articleSpecifier = stateInfo.selectedArticle else {
-			isRestoringState = false
+			pendingArticleNavigationState.finishStateRestoration()
 			return
 		}
 
 		if let article = articles.article(matching: articleSpecifier) {
 			UIView.performWithoutAnimation {
-				selectArticle(article, isShowingExtractedArticle: stateInfo.isShowingExtractedArticle, articleWindowScrollY: stateInfo.articleWindowScrollY)
+				selectArticle(article, isShowingExtractedArticle: stateInfo.isShowingExtractedArticle, articleWindowScrollY: stateInfo.articleWindowScrollY, showTimelineColumn: true, cancelsPendingArticleNavigation: false)
 			}
-			isRestoringState = false
+			pendingArticleNavigationState.finishStateRestoration()
 			return
 		}
 
-		let generation = articleNavigationGeneration
-		Task { @MainActor [weak self] in
+		stateRestorationTask?.cancel()
+		stateRestorationTask = Task { @MainActor [weak self] in
 			let article = await AccountManager.shared.fetchArticleAsync(accountID: articleSpecifier.accountID,
 																		articleID: articleSpecifier.articleID)
-			guard let self else {
+			guard let self,
+				  !Task.isCancelled,
+				  self.pendingArticleNavigationState.isCurrent(generation) else {
 				return
 			}
+			self.stateRestorationTask = nil
 			defer {
-				self.isRestoringState = false
+				if self.pendingArticleNavigationState.isCurrent(generation) {
+					self.pendingArticleNavigationState.finishStateRestoration()
+				}
 			}
-			guard self.articleNavigationGeneration == generation, self.isRestoringState, let article else {
+			let isExpectedSidebarItem = stateInfo.selectedSidebarItem == nil || self.timelineFeed?.sidebarItemID == stateInfo.selectedSidebarItem
+			guard let article,
+				  self.pendingArticleNavigationState.canCompleteStateRestoration(generation: generation, isExpectedSidebarItem: isExpectedSidebarItem, isShowingCollapsedHome: self.isShowingCollapsedFeedsHome) else {
 				return
 			}
 			UIView.performWithoutAnimation {
-				self.selectArticle(article, isShowingExtractedArticle: stateInfo.isShowingExtractedArticle, articleWindowScrollY: stateInfo.articleWindowScrollY)
+				self.selectArticle(article, isShowingExtractedArticle: stateInfo.isShowingExtractedArticle, articleWindowScrollY: stateInfo.articleWindowScrollY, showTimelineColumn: true, cancelsPendingArticleNavigation: false)
 			}
 		}
 	}
@@ -926,6 +945,7 @@ struct SidebarItemNode: Hashable, Sendable {
 	}
 
 	func suspend() {
+		cancelPendingArticleNavigation(clearRestoredArticleSelection: false)
 		invalidateTimelinePreparation()
 		fetchAndMergeArticlesQueue.performCallsImmediately()
 		rebuildBackingStoresQueue.performCallsImmediately()
@@ -1216,6 +1236,10 @@ struct SidebarItemNode: Hashable, Sendable {
 	}
 
 	func selectSidebarItem(indexPath: IndexPath?, animations: Animations = [], deselectArticle: Bool = true, completion: (() -> Void)? = nil) {
+		selectSidebarItem(indexPath: indexPath, animations: animations, deselectArticle: deselectArticle, cancelsPendingArticleNavigation: true, completion: completion)
+	}
+
+	private func selectSidebarItem(indexPath: IndexPath?, animations: Animations = [], deselectArticle: Bool = true, cancelsPendingArticleNavigation: Bool, completion: (() -> Void)? = nil) {
 		Self.logger.debug("SceneCoordinator: selectSidebarItem")
 
 		// Compare by feed identity, not indexPath — indexPath can change when feeds are added/removed
@@ -1224,6 +1248,9 @@ struct SidebarItemNode: Hashable, Sendable {
 			tappedFeed = nodeFor(indexPath)?.representedObject as AnyObject?
 		}
 		guard tappedFeed !== timelineFeed as AnyObject? else {
+			if cancelsPendingArticleNavigation, pendingArticleNavigationState.shouldCancelForSameSidebarItemSelection(isClearingSelection: indexPath == nil) {
+				cancelPendingArticleNavigation(clearRestoredArticleSelection: indexPath == nil)
+			}
 			// Same feed — just make sure the timeline is showing when requested.
 			if indexPath != nil {
 				rootSplitViewController.showColumn(.supplementary)
@@ -1231,13 +1258,16 @@ struct SidebarItemNode: Hashable, Sendable {
 			completion?()
 			return
 		}
+		if cancelsPendingArticleNavigation {
+			cancelPendingArticleNavigation(clearRestoredArticleSelection: true)
+		}
 		videoPlaybackArticles.removeAll()
 
 		currentFeedIndexPath = indexPath
 		mainFeedCollectionViewController.updateFeedSelection(animations: animations)
 
 		if deselectArticle {
-			selectArticle(nil)
+			selectArticle(nil, showTimelineColumn: indexPath != nil, cancelsPendingArticleNavigation: false)
 		}
 
 		if let ip = indexPath, let node = nodeFor(ip), let sidebarItem = node.representedObject as? SidebarItem {
@@ -1248,7 +1278,9 @@ struct SidebarItemNode: Hashable, Sendable {
 				if self.isReadFeedsFiltered {
 					self.rebuildBackingStores()
 				}
-				AppDefaults.shared.selectedSidebarItem = sidebarItem.sidebarItemID
+				if self.timelineFeed as AnyObject? === sidebarItem as AnyObject? {
+					AppDefaults.shared.selectedSidebarItem = sidebarItem.sidebarItemID
+				}
 				completion?()
 			}
 
@@ -1364,6 +1396,14 @@ struct SidebarItemNode: Hashable, Sendable {
 	}
 
 	func selectArticle(_ article: Article?, animations: Animations = [], isShowingExtractedArticle: Bool? = nil, articleWindowScrollY: Int? = nil) {
+		selectArticle(article, animations: animations, isShowingExtractedArticle: isShowingExtractedArticle, articleWindowScrollY: articleWindowScrollY, showTimelineColumn: true, cancelsPendingArticleNavigation: true)
+	}
+
+	private func selectArticle(_ article: Article?, animations: Animations = [], isShowingExtractedArticle: Bool? = nil, articleWindowScrollY: Int? = nil, showTimelineColumn: Bool, cancelsPendingArticleNavigation: Bool) {
+		if cancelsPendingArticleNavigation {
+			cancelPendingArticleNavigation(clearRestoredArticleSelection: article == nil)
+		}
+
 		if article == currentArticle {
 			if article != nil {
 				rootSplitViewController.show(.secondary)
@@ -1377,7 +1417,9 @@ struct SidebarItemNode: Hashable, Sendable {
 		if article == nil {
 			isArticleViewControllerPending = false
 			articleViewController?.article = nil
-			rootSplitViewController.showColumn(.supplementary)
+			if showTimelineColumn {
+				rootSplitViewController.showColumn(.supplementary)
+			}
 			mainTimelineViewController?.updateArticleSelection(animations: animations)
 			return
 		}
@@ -2081,6 +2123,31 @@ extension SceneCoordinator: UISplitViewControllerDelegate {
 
 extension SceneCoordinator: UINavigationControllerDelegate {
 
+	func navigationController(_ navigationController: UINavigationController, willShow viewController: UIViewController, animated: Bool) {
+		guard UIApplication.shared.applicationState != .background else {
+			return
+		}
+
+		guard rootSplitViewController.isCollapsed else {
+			return
+		}
+
+		// Cancel in-flight cold-launch restoration or deep-link fetches as soon as the user
+		// starts navigating back, before the pop animation finishes and didShow runs.
+		guard let fromViewController = navigationController.transitionCoordinator?.viewController(forKey: .from) else {
+			return
+		}
+
+		let isPoppingToFeeds = self.viewController(viewController, contains: mainFeedCollectionViewController)
+			&& !self.viewController(fromViewController, contains: mainFeedCollectionViewController)
+		let isPoppingFromArticleToTimeline = self.viewController(viewController, contains: mainTimelineViewController)
+			&& self.viewController(fromViewController, contains: articleViewController)
+
+		if isPoppingToFeeds || isPoppingFromArticleToTimeline {
+			cancelPendingArticleNavigation(clearRestoredArticleSelection: true)
+		}
+	}
+
 	func navigationController(_ navigationController: UINavigationController, didShow viewController: UIViewController, animated: Bool) {
 		guard UIApplication.shared.applicationState != .background else {
 			return
@@ -2121,6 +2188,42 @@ extension SceneCoordinator: UINavigationControllerDelegate {
 // MARK: Private
 
 private extension SceneCoordinator {
+
+	var isShowingCollapsedFeedsHome: Bool {
+		guard rootSplitViewController.isCollapsed,
+			  mainFeedCollectionViewController.viewIfLoaded?.window != nil,
+			  let navController = mainFeedCollectionViewController.navigationController else {
+			return false
+		}
+		return navController.topViewController === mainFeedCollectionViewController
+	}
+
+	func cancelPendingArticleTasks() {
+		stateRestorationTask?.cancel()
+		stateRestorationTask = nil
+		articleDeepLinkTask?.cancel()
+		articleDeepLinkTask = nil
+	}
+
+	func cancelPendingArticleNavigation(clearRestoredArticleSelection: Bool = false) {
+		cancelPendingArticleTasks()
+		if pendingArticleNavigationState.cancel(clearRestoredArticleSelection: clearRestoredArticleSelection), currentArticle == nil {
+			AppDefaults.shared.selectedArticle = nil
+		}
+	}
+
+	func viewController(_ container: UIViewController?, contains target: UIViewController?) -> Bool {
+		guard let container, let target else {
+			return false
+		}
+		if container === target {
+			return true
+		}
+		if let navController = container as? UINavigationController {
+			return navController.viewControllers.contains { viewController($0, contains: target) }
+		}
+		return container.children.contains { viewController($0, contains: target) }
+	}
 
 	// Reveal the destination column, then focus it. Works across collapsed (iPhone),
 	// two-pane, and three-pane layouts, so arrow-key navigation isn’t limited to the
@@ -3345,8 +3448,9 @@ extension SceneCoordinator {
 			return
 		}
 
-		// A deep link supersedes any in-flight state restoration.
-		isRestoringState = false
+		// A deep link supersedes any in-flight state restoration or earlier article deep link.
+		cancelPendingArticleTasks()
+		let generation = pendingArticleNavigationState.beginArticleDeepLink()
 
 		guard let articlePathUserInfo = userInfo[UserInfoKey.articlePath] as? [AnyHashable: Any],
 			  let accountID = articlePathUserInfo[ArticlePathKey.accountID] as? String,
@@ -3359,13 +3463,10 @@ extension SceneCoordinator {
 				  return
 			  }
 
-		articleNavigationGeneration += 1
-		let generation = articleNavigationGeneration
-
 		let jumpInterval = PerformanceDiagnosticLog.begin("Notification jump", details: "feedID=\(feedID)")
 
 		let openDirectly: @MainActor (Article) -> Void = { [weak self] article in
-			guard let self, self.articleNavigationGeneration == generation else {
+			guard let self, self.pendingArticleNavigationState.isCurrent(generation) else {
 				PerformanceDiagnosticLog.end(jumpInterval, details: "result=superseded")
 				return
 			}
@@ -3380,7 +3481,7 @@ extension SceneCoordinator {
 					self.rootSplitViewController.showColumn(.supplementary)
 				}
 			}
-			self.selectArticle(article)
+			self.selectArticle(article, showTimelineColumn: true, cancelsPendingArticleNavigation: false)
 			PerformanceDiagnosticLog.end(jumpInterval, details: "result=direct-open")
 			if self.currentFeedIndexPath == nil, let feed = self.timelineFeed as? Feed,
 			   feed.accountID == account.accountID, feed.feedID == article.feedID {
@@ -3397,12 +3498,13 @@ extension SceneCoordinator {
 
 		// Otherwise fetch ONLY this single article by primary key (typically <1ms) instead of
 		// waiting on full feed fetch, sorting, sidebar rebuilds, and hardcoded sleeps.
-		Task { @MainActor [weak self] in
+		articleDeepLinkTask = Task { @MainActor [weak self] in
 			let fetched = await account.fetchArticlesAsync(.articleIDs(Set([articleID])))
-			guard let self, self.articleNavigationGeneration == generation else {
+			guard let self, !Task.isCancelled, self.pendingArticleNavigationState.isCurrent(generation) else {
 				PerformanceDiagnosticLog.end(jumpInterval, details: "result=superseded")
 				return
 			}
+			self.articleDeepLinkTask = nil
 			if let article = fetched.first {
 				openDirectly(article)
 				return
@@ -3416,7 +3518,10 @@ extension SceneCoordinator {
 			if self.restoreFeedSelection(userInfo, accountID: accountID, feedID: feedID, articleID: articleID) {
 				return
 			}
-			self.discloseFeed(feed, initialLoad: true) {
+			self.discloseFeed(feed, initialLoad: true) { [weak self] in
+				guard let self, self.timelineFeed?.sidebarItemID == feed.sidebarItemID else {
+					return
+				}
 				self.selectArticleInCurrentFeed(articleID)
 			}
 		}
@@ -3550,7 +3655,12 @@ private extension SceneCoordinator {
 			return false
 		}
 
-		selectSidebarItem(indexPath: sidebarItemIndexPath) {
+		cancelPendingArticleNavigation(clearRestoredArticleSelection: true)
+		let generation = pendingArticleNavigationState.generation
+		selectSidebarItem(indexPath: sidebarItemIndexPath, cancelsPendingArticleNavigation: false) { [weak self] in
+			guard let self, self.pendingArticleNavigationState.isCurrent(generation) else {
+				return
+			}
 			self.selectArticleInCurrentFeed(articleID)
 		}
 

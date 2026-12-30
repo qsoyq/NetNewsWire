@@ -334,6 +334,9 @@ final class ArticleViewController: UIViewController {
 
 	override func viewDidDisappear(_ animated: Bool) {
 		super.viewDidDisappear(animated)
+		if isMovingFromParent || navigationController?.isMovingFromParent == true {
+			coordinator.isArticleViewControllerPending = false
+		}
 		restoreOriginalPopGestureRecognizerDelegate()
 	}
 

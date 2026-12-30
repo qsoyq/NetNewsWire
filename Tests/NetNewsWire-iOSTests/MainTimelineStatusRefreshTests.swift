@@ -9,6 +9,139 @@ import UIKit
 @MainActor @Suite(.serialized) struct MainTimelineStatusRefreshTests {
 
 	@Test(arguments: [false, true])
+	func stateRestorationDoesNotBounceBackAfterReturningToHome(hideReadArticles: Bool) async throws {
+		let fixture = try await TimelineFixture()
+		defer { fixture.close() }
+		let coordinator = fixture.coordinator
+		let feed = try #require(coordinator.timelineFeed as? Feed)
+		let sidebarID = try #require(feed.sidebarItemID)
+		let accountContainerID = try #require(fixture.account.containerID)
+		let article = fixture.articles[0]
+
+		try await fixture.account.markArticles(articleIDs: [article.articleID], statusKey: .read, flag: true)
+		coordinator.selectFeed(nil)
+		for _ in 0..<150 where fixture.timeline.viewIfLoaded?.window != nil {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		try #require(coordinator.timelineFeed == nil)
+		try #require(coordinator.currentArticle == nil)
+
+		let stateInfo = StateRestorationInfo(
+			hideReadFeeds: false,
+			expandedContainers: [accountContainerID],
+			selectedSidebarItem: sidebarID,
+			smartFeedsHidingReadArticles: [],
+			feedsHidingReadArticles: hideReadArticles ? [fixture.account.accountID: [feed.feedID]] : [:],
+			foldersShowingReadArticles: [:],
+			sidebarItemTimelineSortDirections: [:],
+			selectedArticle: ArticleSpecifier(article: article),
+			articleWindowScrollY: 0,
+			isShowingExtractedArticle: false
+		)
+		AppDefaults.shared.selectedArticle = ArticleSpecifier(article: article)
+		AppDefaults.shared.selectedSidebarItem = sidebarID
+
+		coordinator.restoreWindowState(stateInfo, restoreSelection: true)
+		// Immediately navigate back to the feeds home screen before restoration finishes.
+		coordinator.navigateToFeeds()
+		coordinator.selectFeed(nil)
+
+		for _ in 0..<20 {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+
+		#expect(coordinator.timelineFeed == nil)
+		#expect(coordinator.currentArticle == nil)
+		#expect(!coordinator.isArticleViewControllerShowing)
+		#expect(AppDefaults.shared.selectedSidebarItem == nil)
+		#expect(AppDefaults.shared.selectedArticle == nil)
+	}
+
+	@Test func stateRestorationDoesNotBounceBackWhenSwitchingToAnotherFeed() async throws {
+		let fixture = try await TimelineFixture()
+		defer { fixture.close() }
+		let coordinator = fixture.coordinator
+		let feed = try #require(coordinator.timelineFeed as? Feed)
+		let sidebarID = try #require(feed.sidebarItemID)
+		let accountContainerID = try #require(fixture.account.containerID)
+		let article = fixture.articles[0]
+
+		let otherFeed = fixture.account.createFeed(with: "Other timeline fixture", url: "https://example.invalid/other-timeline-fixture",
+			feedID: "https://example.invalid/other-timeline-fixture", homePageURL: nil)
+		fixture.account.addFeedToTreeAtTopLevel(otherFeed)
+		let otherSidebarID = try #require(otherFeed.sidebarItemID)
+
+		try await fixture.account.markArticles(articleIDs: [article.articleID], statusKey: .read, flag: true)
+		coordinator.selectFeed(nil)
+		for _ in 0..<150 where fixture.timeline.viewIfLoaded?.window != nil {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+
+		let stateInfo = StateRestorationInfo(
+			hideReadFeeds: false,
+			expandedContainers: [accountContainerID],
+			selectedSidebarItem: sidebarID,
+			smartFeedsHidingReadArticles: [],
+			feedsHidingReadArticles: [fixture.account.accountID: [feed.feedID]],
+			foldersShowingReadArticles: [:],
+			sidebarItemTimelineSortDirections: [:],
+			selectedArticle: ArticleSpecifier(article: article),
+			articleWindowScrollY: 0,
+			isShowingExtractedArticle: false
+		)
+
+		coordinator.restoreWindowState(stateInfo, restoreSelection: true)
+		coordinator.selectFeed(otherFeed)
+
+		for _ in 0..<20 {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+
+		#expect(coordinator.timelineFeed?.sidebarItemID == otherSidebarID)
+		#expect(coordinator.currentArticle == nil)
+		#expect(!coordinator.isArticleViewControllerShowing)
+		#expect(AppDefaults.shared.selectedArticle == nil)
+	}
+
+	@Test func stateRestorationRestoresReadArticleWhenUserStays() async throws {
+		let fixture = try await TimelineFixture()
+		defer { fixture.close() }
+		let coordinator = fixture.coordinator
+		let feed = try #require(coordinator.timelineFeed as? Feed)
+		let sidebarID = try #require(feed.sidebarItemID)
+		let accountContainerID = try #require(fixture.account.containerID)
+		let article = fixture.articles[0]
+
+		try await fixture.account.markArticles(articleIDs: [article.articleID], statusKey: .read, flag: true)
+		coordinator.selectFeed(nil)
+		for _ in 0..<150 where fixture.timeline.viewIfLoaded?.window != nil {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+
+		let stateInfo = StateRestorationInfo(
+			hideReadFeeds: false,
+			expandedContainers: [accountContainerID],
+			selectedSidebarItem: sidebarID,
+			smartFeedsHidingReadArticles: [],
+			feedsHidingReadArticles: [fixture.account.accountID: [feed.feedID]],
+			foldersShowingReadArticles: [:],
+			sidebarItemTimelineSortDirections: [:],
+			selectedArticle: ArticleSpecifier(article: article),
+			articleWindowScrollY: 0,
+			isShowingExtractedArticle: false
+		)
+
+		coordinator.restoreWindowState(stateInfo, restoreSelection: true)
+		for _ in 0..<150 where coordinator.currentArticle != article || !coordinator.isArticleViewControllerShowing {
+			try await Task.sleep(for: .milliseconds(20))
+		}
+
+		#expect(coordinator.timelineFeed?.sidebarItemID == sidebarID)
+		#expect(coordinator.currentArticle == article)
+		#expect(coordinator.isArticleViewControllerShowing)
+	}
+
+	@Test(arguments: [false, true])
 	func notificationBackWhileFeedIsUnavailableThenRecovers(leaveBeforeRecovery: Bool) async throws {
 		let fixture = try await TimelineFixture()
 		defer { fixture.close() }
